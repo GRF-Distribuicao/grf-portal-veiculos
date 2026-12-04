@@ -75,9 +75,10 @@ test("carreta abastecida por outro transbordo continua só pelo peso", () => {
   assert.equal(r.ocupPeso, 0.5);
 });
 
-test("placa RKS continua em 0%", () => {
+test("placa RKS fica fora da ocupação, mesmo com capacidade no cadastro", () => {
   ctx.FLEET_DB.RKS0001 = { capKg: 26000, capPaletes: 28, modelo: "CARRETA", tipoVeic: null };
   const r = rec({ placa: "RKS0001", pesoBruto: 13000, paletesWMS: 28 });
-  assert.equal(r.ocupPeso, 0);
-  assert.equal(util([r]), 0);
+  assert.equal(r.ocupPeso, null);
+  assert.equal(r.capKg, null);
+  assert.equal(util([r]), null);
 });

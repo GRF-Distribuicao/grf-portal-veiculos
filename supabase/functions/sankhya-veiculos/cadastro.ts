@@ -1,0 +1,181 @@
+// Monta o registro de veículo que vai para o Sankhya (parte 2), sem acesso a
+// rede ou banco (testado em tests/sankhya-cadastro.test.mjs).
+//
+// Regras combinadas com a GRF:
+// - O portal prevalece. O complemento da aba Integração (migração 28) só
+//   preenche rodado, carroceria e anos quando o portal está vazio.
+// - Campos vindos do portal: placa, marca/modelo, renavam, chassi, anos,
+//   rodado, carroceria, parceiro, PESOMAX (lotação), TARA, ANTT (RNTRC), cor e
+//   número do motor.
+// - Campos fixos, iguais nos veículos já cadastrados no Sankhya (conferidos
+//   com o modo inspecionar): ATIVO, EMPPARC, TIPOVEICULO, VIATRANSP, AFERICAO,
+//   TIPOAFERICAO, EMITEEXPED.
+// - PROPRIO, TIPOPROP, CATEGORIA, CODCID e COMBUSTIVEL não são enviados.
+
+export interface VeiculoPortal {
+  plate: string | null;
+  brand_model: string | null;
+  renavam: string | null;
+  chassis: string | null;
+  manufacture_year: number | null;
+  model_year: number | null;
+  sankhya_tipo_rodado: string | null;
+  sankhya_tipo_carroceria: string | null;
+  sankhya_codparc: number | null;
+  tare_kg: number | string | null;
+  lotacao_kg: number | string | null;
+  rntrc: string | null;
+  color: string | null;
+  engine_number: string | null;
+}
+
+export interface ComplementoSankhya {
+  tipo_rodado: string | null;
+  tipo_carroceria: string | null;
+  ano_fabricacao: number | null;
+  ano_modelo: number | null;
+}
+
+export const CAMPOS_FIXOS: Readonly<Record<string, string>> = {
+  ATIVO: "S",
+  EMPPARC: "P",
+  TIPOVEICULO: "1",
+  VIATRANSP: "R",
+  AFERICAO: "N",
+  TIPOAFERICAO: "K",
+  EMITEEXPED: "S",
+};
+
+function vazio(v: unknown): boolean {
+  if (v === null || v === undefined) return true;
+  if (typeof v === "number") return !Number.isFinite(v) || v <= 0;
+  return String(v).trim() === "";
+}
+
+/** Portal + complemento: o complemento só entra onde o portal está vazio. */
+export function juntarComplemento(
+  portal: VeiculoPortal,
+  comp: ComplementoSankhya | null,
+): { dados: VeiculoPortal; doComplemento: string[] } {
+  const dados: VeiculoPortal = { ...portal };
+  const doComplemento: string[] = [];
+  if (!comp) return { dados, doComplemento };
+  const pares: [keyof VeiculoPortal, keyof ComplementoSankhya][] = [
+    ["sankhya_tipo_rodado", "tipo_rodado"],
+    ["sankhya_tipo_carroceria", "tipo_carroceria"],
+    ["manufacture_year", "ano_fabricacao"],
+    ["model_year", "ano_modelo"],
+  ];
+  for (const [p, c] of pares) {
+    if (vazio(portal[p]) && !vazio(comp[c])) {
+      (dados as unknown as Record<string, unknown>)[p] = comp[c];
+      doComplemento.push(p);
+    }
+  }
+  return { dados, doComplemento };
+}
+
+/** "03-Cavalo Mecânico" -> "03" (o Sankhya guarda só o código). */
+export function codigoDaLista(valor: string | null): string | null {
+  const m = /^(\d{2})-/.exec(String(valor ?? "").trim());
+  return m ? m[1] : null;
+}
+
+function inteiroPositivo(v: unknown): number | null {
+  if (v === null || v === undefined || String(v).trim() === "") return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.round(n);
+}
+
+function texto(v: unknown): string {
+  return String(v ?? "").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Campos do registro do Sankhya. `faltando` não vazio = não envia.
+ * `avisos` = campos opcionais que ficaram de fora.
+ */
+export function montarCadastro(d: VeiculoPortal): {
+  campos: Record<string, string>;
+  faltando: string[];
+  avisos: string[];
+} {
+  const campos: Record<string, string> = {};
+  const faltando: string[] = [];
+  const avisos: string[] = [];
+
+  const placa = String(d.plate ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (/^[A-Z0-9]{7}$/.test(placa)) campos.PLACA = placa;
+  else faltando.push("Placa");
+
+  const marca = texto(d.brand_model).toUpperCase();
+  if (marca) campos.MARCAMODELO = marca;
+  else faltando.push("Marca/modelo");
+
+  const renavam = texto(d.renavam);
+  if (/^\d{9,11}$/.test(renavam)) campos.RENAVAM = renavam;
+  else faltando.push("Renavam");
+
+  const chassi = texto(d.chassis).toUpperCase().replace(/\s/g, "");
+  if (/^[A-Z0-9]{5,30}$/.test(chassi)) campos.CHASSIS = chassi;
+  else faltando.push("Chassi");
+
+  const anoFab = inteiroPositivo(d.manufacture_year);
+  const anoMod = inteiroPositivo(d.model_year);
+  if (anoFab && anoFab >= 1950 && anoFab <= 2100) campos.ANOFABRIC = String(anoFab);
+  else faltando.push("Ano de fabricação");
+  if (anoMod && anoMod >= 1950 && anoMod <= 2100) campos.ANOMOD = String(anoMod);
+  else faltando.push("Ano do modelo");
+  if (anoFab && anoMod && anoMod < anoFab) faltando.push("Ano do modelo menor que o de fabricação");
+
+  const rodado = codigoDaLista(d.sankhya_tipo_rodado);
+  if (rodado) campos.TIPOROD = rodado;
+  else faltando.push("Tipo de rodado");
+
+  const carroceria = codigoDaLista(d.sankhya_tipo_carroceria);
+  if (carroceria) campos.TIPOCAR = carroceria;
+  else faltando.push("Tipo de carroceria");
+
+  const codparc = inteiroPositivo(d.sankhya_codparc);
+  if (codparc) campos.CODPARC = String(codparc);
+  else faltando.push("Parceiro (código da transportadora)");
+
+  const lotacao = inteiroPositivo(d.lotacao_kg);
+  if (lotacao) campos.PESOMAX = String(lotacao);
+  else faltando.push("Lotação");
+
+  const tara = inteiroPositivo(d.tare_kg);
+  if (tara) campos.TARA = String(tara);
+  else faltando.push("Tara");
+
+  const antt = texto(d.rntrc).replace(/\D/g, "");
+  if (antt) campos.ANTT = antt;
+  else avisos.push("ANTT (RNTRC) vazio no portal");
+
+  const cor = texto(d.color).toUpperCase();
+  if (cor) campos.COR = cor;
+
+  const motor = texto(d.engine_number).toUpperCase();
+  if (motor) campos.NUMMOTOR = motor;
+
+  Object.assign(campos, CAMPOS_FIXOS);
+  return { campos, faltando, avisos };
+}
+
+/** Campos enviados que o Sankhya gravou diferente (conferência depois do envio). */
+export function divergencias(
+  enviados: Record<string, string>,
+  gravados: Record<string, string | null>,
+): { campo: string; enviado: string; gravado: string | null }[] {
+  const norm = (v: string | null) => String(v ?? "").trim().toUpperCase();
+  return Object.entries(enviados)
+    .filter(([k, v]) => {
+      const g = gravados[k];
+      if (/^\d+$/.test(v) && g != null && /^\d+(\.0+)?$/.test(String(g).trim())) {
+        return Number(v) !== Number(g);
+      }
+      return norm(v) !== norm(g ?? null);
+    })
+    .map(([campo, enviado]) => ({ campo, enviado, gravado: gravados[campo] ?? null }));
+}

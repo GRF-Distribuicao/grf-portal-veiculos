@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import {
   approveSankhyaCadastro,
   saveSankhyaComplement,
+  searchSankhyaCidades,
   cancelSankhyaCadastro,
   getSankhyaSyncStatus,
   listSankhyaCandidates,
@@ -160,6 +161,8 @@ function SankhyaCandidatesSection() {
   });
 
   const all = data?.list ?? [];
+  const fuelLabel = (code: string | null) =>
+    code ? (data?.fuelOptions.find((f) => f.codigo === code)?.descricao ?? code) : "—";
   const shown = all.filter((c) => c.filter === filter);
   const count = (id: SankhyaFilter) => all.filter((c) => c.filter === id).length;
 
@@ -240,6 +243,10 @@ function SankhyaCandidatesSection() {
                     Rodado: {c.tipoRodado ?? "—"} · Carroceria: {c.tipoCarroceria ?? "—"} · Anos:{" "}
                     {c.anoFabricacao ?? "—"}/{c.anoModelo ?? "—"}
                   </p>
+                  <p className="text-xs text-muted-foreground">
+                    Cidade: {c.cidade ?? (c.codcid ? `código ${c.codcid}` : "—")} · Combustível:{" "}
+                    {fuelLabel(c.combustivel)}
+                  </p>
                   {c.fromComplement.length > 0 && (
                     <p className="text-xs text-muted-foreground">
                       Completado pela GRF só para o Sankhya (o portal não muda).
@@ -293,6 +300,7 @@ function SankhyaCandidatesSection() {
                 {editing === c.vehicleId && (
                   <ComplementForm
                     candidate={c}
+                    fuelOptions={data?.fuelOptions ?? []}
                     onSaved={async () => {
                       setEditing(null);
                       await queryClient.invalidateQueries({ queryKey: ["sankhya-candidates"] });
@@ -395,12 +403,15 @@ function SankhyaSyncSection() {
  */
 function ComplementForm({
   candidate,
+  fuelOptions,
   onSaved,
 }: {
   candidate: SankhyaCandidate;
+  fuelOptions: { codigo: string; descricao: string }[];
   onSaved: () => Promise<void>;
 }) {
   const save = useServerFn(saveSankhyaComplement);
+  const searchCities = useServerFn(searchSankhyaCidades);
   const own = (field: string, value: string | number | null) =>
     candidate.fromComplement.includes(field) && value != null ? String(value) : "";
   const [rodado, setRodado] = useState(own("sankhya_tipo_rodado", candidate.tipoRodado));
@@ -409,6 +420,18 @@ function ComplementForm({
   );
   const [anoFab, setAnoFab] = useState(own("manufacture_year", candidate.anoFabricacao));
   const [anoMod, setAnoMod] = useState(own("model_year", candidate.anoModelo));
+  // Cidade: escolha manual na lista do Sankhya; a cidade da placa no portal só
+  // preenche a busca para facilitar.
+  const [codcid, setCodcid] = useState<number | null>(
+    candidate.fromComplement.includes("sankhya_codcid") ? candidate.codcid : null,
+  );
+  const [cityLabel, setCityLabel] = useState(candidate.cidade ?? "");
+  const [cityQuery, setCityQuery] = useState(
+    candidate.cidade ?? candidate.plateCity?.split(" - ")[0] ?? "",
+  );
+  const [cityResults, setCityResults] = useState<{ codcid: number; label: string }[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [combustivel, setCombustivel] = useState(own("sankhya_combustivel", candidate.combustivel));
   const [saving, setSaving] = useState(false);
   const show = (key: string) => candidate.completable.includes(key as never);
   const id = candidate.vehicleId;
@@ -425,6 +448,8 @@ function ComplementForm({
             (typeof SANKHYA_CARROCERIA_OPTIONS)[number] | null,
           anoFabricacao: anoFab ? Number(anoFab) : null,
           anoModelo: anoMod ? Number(anoMod) : null,
+          codcid,
+          combustivel: combustivel || null,
         },
       });
       if (!result.ok) {
@@ -435,6 +460,17 @@ function ComplementForm({
       await onSaved();
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function findCities() {
+    setSearching(true);
+    try {
+      const result = await searchCities({ data: { q: cityQuery } });
+      setCityResults(result.cities);
+      if (!result.cities.length) toast.error("Nenhuma cidade encontrada na lista do Sankhya.");
+    } finally {
+      setSearching(false);
     }
   }
 
@@ -449,7 +485,7 @@ function ComplementForm({
         {candidate.registrationId && (
           <>
             {" "}
-            Confira os anos no CRLV:{" "}
+            Confira os anos e a cidade no CRLV:{" "}
             <Link to="/admin/$id" params={{ id: candidate.registrationId }} className="underline">
               abrir o cadastro e os anexos
             </Link>
@@ -516,7 +552,79 @@ function ComplementForm({
             />
           </label>
         )}
+        {show("combustivel") && (
+          <label className="text-xs font-semibold">
+            Combustível
+            <select
+              className={fieldClass}
+              value={combustivel}
+              onChange={(e) => setCombustivel(e.target.value)}
+            >
+              <option value="">Selecione</option>
+              {fuelOptions.map((f) => (
+                <option key={f.codigo} value={f.codigo}>
+                  {f.descricao}
+                </option>
+              ))}
+            </select>
+            {fuelOptions.length === 0 && (
+              <span className="mt-1 block font-normal text-muted-foreground">
+                Opções ainda não liberadas.
+              </span>
+            )}
+          </label>
+        )}
       </div>
+      {show("codcid") && (
+        <div className="mt-3 text-xs">
+          <p className="font-semibold">Cidade do veículo (CRLV){codcid ? `: ${cityLabel}` : ""}</p>
+          <div className="mt-1 flex gap-2">
+            <input
+              className={fieldClass + " mt-0"}
+              placeholder="Digite o nome da cidade"
+              value={cityQuery}
+              onChange={(e) => setCityQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void findCities();
+                }
+              }}
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={searching || cityQuery.trim().length < 2}
+              onClick={() => void findCities()}
+            >
+              Buscar
+            </Button>
+          </div>
+          {cityResults.length > 0 && (
+            <ul className="mt-2 max-h-48 overflow-auto rounded-md border border-border bg-background">
+              {cityResults.map((city) => (
+                <li key={city.codcid}>
+                  <button
+                    type="button"
+                    className={
+                      "w-full px-2 py-1.5 text-left hover:bg-muted" +
+                      (codcid === city.codcid ? " font-semibold" : "")
+                    }
+                    onClick={() => {
+                      setCodcid(city.codcid);
+                      setCityLabel(city.label);
+                      setCityResults([]);
+                    }}
+                  >
+                    {city.label}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
       <div className="mt-3 flex justify-end">
         <Button type="submit" size="sm" disabled={saving}>
           {saving ? "Salvando…" : "Salvar para o Sankhya"}

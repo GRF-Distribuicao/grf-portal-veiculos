@@ -5,6 +5,8 @@
 //   { "modo": "ping" | "simular" | "aplicar", "origem": "manual" | "agendada" }
 //   { "modo": "inspecionar", "placa": "ABC1D23" }
 //   { "modo": "inspecionar_cidade", "codcid": 3335 }
+//   { "modo": "atualizar_cidades" }
+//   { "modo": "valores_combustivel" }
 // - ping:    testa se o Sankhya responde e se os segredos existem.
 // - inspecionar: só leitura. Devolve todos os campos do registro de UM veículo
 //            que já existe no Sankhya (procurado pela placa na última leitura
@@ -13,6 +15,12 @@
 // - inspecionar_cidade: só leitura. Devolve todos os campos de UMA cidade do
 //            Sankhya pelo código (CODCID), para conhecer o cadastro de cidades.
 //            Não grava nada.
+// - atualizar_cidades: LÊ as cidades do Sankhya e copia para a tabela do
+//            portal sankhya_cidade (busca da cidade na aba Integração). Não
+//            grava nada no Sankhya e não mexe em veículos.
+// - valores_combustivel: só leitura. Lista os códigos de combustível já
+//            usados nos veículos do Sankhya, com placas de exemplo e o
+//            combustível que o portal tem para elas. Não grava nada.
 //   { "modo": "cadastrar", "placa": "ABC1D23", "enviar": false | true }
 // - cadastrar: UM veículo que recebeu o OK na aba Integração.
 //            enviar=false (padrão): só mostra o que seria enviado e confere a
@@ -26,8 +34,7 @@
 //            muda nenhum veículo do portal (padrão).
 // - aplicar: igual, e marca sankhya_registered = true nos veículos do portal
 //            cuja placa existe ATIVA no Sankhya. Nunca desmarca.
-// Os modos ping, inspecionar, inspecionar_cidade, simular e aplicar não
-// cadastram nada no Sankhya.
+// Só o modo cadastrar (com enviar=true) grava no Sankhya.
 //
 // Segredos: SANKHYA_USER, SANKHYA_PASS, SANKHYA_SYNC_TOKEN (e opcional
 // SANKHYA_URL). Separados dos da Central de Devoluções.
@@ -228,6 +235,103 @@ async function inspecionarCidade(codigoInformado: unknown) {
   }
 }
 
+// ---------- Leitura paginada genérica (só leitura) ----------
+async function carregarTodos(sessao: string, entidade: string, campos: string, ordem: string, inicio: number) {
+  const todos: Record<string, string>[] = [];
+  for (let pagina = 0; ; pagina++) {
+    if (Date.now() - inicio > LIMITE_MS) throw new Error(`Tempo esgotado lendo ${entidade} no Sankhya (página ${pagina}).`);
+    const j = await sankhya("CRUDServiceProvider.loadRecords", {
+      serviceName: "CRUDServiceProvider.loadRecords",
+      requestBody: {
+        dataSet: {
+          rootEntity: entidade,
+          includePresentationFields: "N",
+          offsetPage: String(pagina),
+          orderByExpression: ordem,
+          criteria: { expression: { $: "1 = 1" } },
+          entity: { fieldset: { list: campos } },
+        },
+      },
+    }, sessao);
+    if (j.status !== "1") throw new Error(`Erro lendo ${entidade} no Sankhya: ` + (j.statusMessage ?? JSON.stringify(j).slice(0, 300)));
+    const ents = j.responseBody?.entities;
+    if (!ents || !ents.entity) break;
+    let meta = ents.metadata.fields.field;
+    if (!Array.isArray(meta)) meta = [meta];
+    const nomes: string[] = meta.map((f: any) => f.name);
+    const lista = Array.isArray(ents.entity) ? ents.entity : [ents.entity];
+    for (const e of lista) {
+      const o: Record<string, string> = {};
+      nomes.forEach((n, i) => { const v = e["f" + i]; o[n] = v && v.$ !== undefined ? String(v.$) : ""; });
+      todos.push(o);
+    }
+    if (String(ents.hasMoreResult) !== "true" || !lista.length) break;
+  }
+  return todos;
+}
+
+// ---------- Atualizar cidades (lê o Sankhya, grava só sankhya_cidade) ----------
+async function atualizarCidades() {
+  const inicio = Date.now();
+  const sessao = await login();
+  let linhas: Record<string, string>[];
+  try {
+    linhas = await carregarTodos(sessao, "Cidade", "CODCID,NOMECID,UFNOMECID,CODMUNFIS", "this.CODCID", inicio);
+  } finally {
+    await logout(sessao);
+  }
+  const cidades = linhas
+    .map((l) => {
+      const codcid = Number.parseInt(l.CODCID, 10);
+      const uf = /\s-\s([A-Z]{2})\s*$/.exec(String(l.UFNOMECID ?? ""))?.[1] ?? null;
+      return { codcid, nome: String(l.NOMECID ?? "").trim(), uf, codmunfis: String(l.CODMUNFIS ?? "").trim() || null };
+    })
+    .filter((c) => Number.isSafeInteger(c.codcid) && c.codcid > 0 && c.nome);
+  if (!cidades.length) return json({ erro: "O Sankhya não devolveu nenhuma cidade; nada foi alterado." }, 502);
+  // Só insere/atualiza; nunca apaga (o complemento pode apontar para uma cidade).
+  await sql.begin(async (tx: any) => {
+    for (let i = 0; i < cidades.length; i += 500) {
+      await tx`insert into public.sankhya_cidade ${tx(cidades.slice(i, i + 500), "codcid", "nome", "uf", "codmunfis")}
+        on conflict (codcid) do update set nome = excluded.nome, uf = excluded.uf,
+          codmunfis = excluded.codmunfis, updated_at = now()`;
+    }
+  });
+  return json({ cidades_lidas: linhas.length, cidades_gravadas: cidades.length, sem_uf: cidades.filter((c) => !c.uf).length, ms: Date.now() - inicio });
+}
+
+// ---------- Valores de combustível em uso (só leitura) ----------
+async function valoresCombustivel() {
+  const inicio = Date.now();
+  const sessao = await login();
+  let linhas: Record<string, string>[];
+  try {
+    linhas = await carregarTodos(sessao, ENTIDADE, "CODVEICULO,PLACA,COMBUSTIVEL,ATIVO", "this.CODVEICULO", inicio);
+  } finally {
+    await logout(sessao);
+  }
+  const portal = await sql`select plate, fuel from public.vehicles where fuel is not null and trim(fuel) <> ''`;
+  const fuelByPlate = new Map<string, string>(portal.map((r: any) => [plateKey(r.plate), String(r.fuel).trim().toUpperCase()]));
+  const porCodigo = new Map<string, { veiculos: number; ativos: number; exemplos: string[]; combustivel_no_portal: Record<string, number> }>();
+  for (const l of linhas) {
+    const codigo = String(l.COMBUSTIVEL ?? "").trim() || "(vazio)";
+    const g = porCodigo.get(codigo) ?? { veiculos: 0, ativos: 0, exemplos: [], combustivel_no_portal: {} };
+    g.veiculos++;
+    if (String(l.ATIVO ?? "").trim().toUpperCase() === "S") g.ativos++;
+    const chave = plateKey(l.PLACA);
+    const noPortal = fuelByPlate.get(chave);
+    if (noPortal) {
+      g.combustivel_no_portal[noPortal] = (g.combustivel_no_portal[noPortal] ?? 0) + 1;
+      if (g.exemplos.length < 5) g.exemplos.push(`${chave} (portal: ${noPortal})`);
+    }
+    porCodigo.set(codigo, g);
+  }
+  return json({
+    veiculos_lidos: linhas.length,
+    codigos: Object.fromEntries([...porCodigo.entries()].sort((a, b) => b[1].veiculos - a[1].veiculos)),
+    ms: Date.now() - inicio,
+  });
+}
+
 // ---------- Cadastrar (parte 2: um veículo por vez) ----------
 const TRAVA_VENCIDA_MIN = 10; // igual ao intervalo da trava no SQL abaixo
 
@@ -322,7 +426,7 @@ async function cadastrar(placaInformada: unknown, enviar: boolean) {
            v.tare_kg, v.lotacao_kg, v.rntrc, v.color, v.engine_number,
            v.completion_status, v.sankhya_registered,
            vi.sankhya_tipo_rodado, vi.sankhya_tipo_carroceria, vi.sankhya_codparc,
-           c.tipo_rodado, c.tipo_carroceria, c.ano_fabricacao, c.ano_modelo,
+           c.tipo_rodado, c.tipo_carroceria, c.ano_fabricacao, c.ano_modelo, c.codcid, c.combustivel,
            q.status as fila_status, q.updated_at as fila_atualizada
       from public.vehicles v
       join public.sankhya_integration_queue q on q.vehicle_id = v.id
@@ -348,9 +452,14 @@ async function cadastrar(placaInformada: unknown, enviar: boolean) {
     sankhya_tipo_rodado: r.sankhya_tipo_rodado, sankhya_tipo_carroceria: r.sankhya_tipo_carroceria,
     sankhya_codparc: r.sankhya_codparc, tare_kg: r.tare_kg, lotacao_kg: r.lotacao_kg,
     rntrc: r.rntrc, color: r.color, engine_number: r.engine_number,
+    // O portal não tem os códigos do Sankhya: cidade e combustível vêm só do complemento.
+    sankhya_codcid: null, sankhya_combustivel: null,
   };
-  const complemento = r.tipo_rodado || r.tipo_carroceria || r.ano_fabricacao || r.ano_modelo
-    ? { tipo_rodado: r.tipo_rodado, tipo_carroceria: r.tipo_carroceria, ano_fabricacao: r.ano_fabricacao, ano_modelo: r.ano_modelo }
+  const complemento = r.tipo_rodado || r.tipo_carroceria || r.ano_fabricacao || r.ano_modelo || r.codcid || r.combustivel
+    ? {
+        tipo_rodado: r.tipo_rodado, tipo_carroceria: r.tipo_carroceria, ano_fabricacao: r.ano_fabricacao,
+        ano_modelo: r.ano_modelo, codcid: r.codcid, combustivel: r.combustivel,
+      }
     : null;
   const { dados, doComplemento } = juntarComplemento(portal, complemento);
   const { campos, faltando, avisos } = montarCadastro(dados);
@@ -541,6 +650,8 @@ async function tratar(req: Request): Promise<Response> {
   }
   if (corpo.modo === "inspecionar") return inspecionar(corpo.placa);
   if (corpo.modo === "inspecionar_cidade") return inspecionarCidade(corpo.codcid);
+  if (corpo.modo === "atualizar_cidades") return atualizarCidades();
+  if (corpo.modo === "valores_combustivel") return valoresCombustivel();
   if (corpo.modo === "cadastrar") return cadastrar(corpo.placa, corpo.enviar === true);
   return executar(corpo.modo === "aplicar" ? "aplicar" : "simular", origem);
 }

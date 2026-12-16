@@ -1,14 +1,21 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { Plug, Info, Download } from "lucide-react";
+import { Plug, Info, Download, CheckCircle2, AlertTriangle } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { exportSankhyaQueue } from "@/lib/grf-sankhya-export.functions";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { listRegistrations } from "@/lib/grf.functions";
 import { StatusBadge } from "@/components/grf/status-badge";
 import { prettyPlate } from "@/lib/grf-domain";
 import { Button } from "@/components/ui/button";
+import {
+  approveSankhyaCadastro,
+  cancelSankhyaCadastro,
+  listSankhyaCandidates,
+  type SankhyaCandidate,
+} from "@/lib/grf-sankhya-queue.functions";
+import { SANKHYA_QUEUE_LABEL, type SankhyaFilter } from "@/lib/grf-sankhya-queue";
 
 export const Route = createFileRoute("/admin/sankhya")({
   head: () => ({
@@ -75,6 +82,8 @@ function SankhyaPage() {
         </p>
       </div>
 
+      <SankhyaCandidatesSection />
+
       <section className="mt-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-bold">Fila: prontos para integração</h2>
@@ -127,5 +136,153 @@ function SankhyaPage() {
         ))}
       </section>
     </main>
+  );
+}
+
+const FILTERS: { id: SankhyaFilter; label: string }[] = [
+  { id: "PRONTOS", label: "Completos sem Sankhya" },
+  { id: "FALTAM_DADOS", label: "Faltam dados" },
+  { id: "COM_OK", label: "Com OK para cadastrar" },
+];
+
+/**
+ * Veículos completos que ainda não estão no Sankhya (migração 26). A GRF
+ * confere e dá o "OK para cadastrar"; nada é enviado ao Sankhya nesta etapa e
+ * o cadastro do veículo não muda.
+ */
+function SankhyaCandidatesSection() {
+  const list = useServerFn(listSankhyaCandidates);
+  const approve = useServerFn(approveSankhyaCadastro);
+  const cancel = useServerFn(cancelSankhyaCadastro);
+  const queryClient = useQueryClient();
+  const [filter, setFilter] = useState<SankhyaFilter>("PRONTOS");
+  const [busy, setBusy] = useState<string | null>(null);
+  const { data, isLoading } = useQuery({
+    queryKey: ["sankhya-candidates"],
+    queryFn: () => list(),
+  });
+
+  const all = data?.list ?? [];
+  const shown = all.filter((c) => c.filter === filter);
+  const count = (id: SankhyaFilter) => all.filter((c) => c.filter === id).length;
+
+  async function act(candidate: SankhyaCandidate, action: "approve" | "cancel") {
+    setBusy(candidate.vehicleId);
+    try {
+      const result =
+        action === "approve"
+          ? await approve({ data: { vehicleId: candidate.vehicleId } })
+          : await cancel({ data: { vehicleId: candidate.vehicleId } });
+      if (!result.ok) {
+        toast.error(result.error);
+        return;
+      }
+      toast.success(
+        action === "approve"
+          ? `${prettyPlate(candidate.plate)} com OK para cadastrar no Sankhya.`
+          : `OK retirado de ${prettyPlate(candidate.plate)}.`,
+      );
+      await queryClient.invalidateQueries({ queryKey: ["sankhya-candidates"] });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="mt-8">
+      <h2 className="text-lg font-bold">Cadastro no Sankhya</h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        Veículos com cadastro completo que ainda não estão no Sankhya. Confira e dê o OK: só os
+        veículos com OK serão enviados quando a rotina de cadastro for ativada. Dar o OK não altera
+        o cadastro do veículo.
+      </p>
+      {data && !data.queueReady && (
+        <p className="mt-3 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
+          A fila ainda não foi criada no banco (migração 26). A lista abaixo é só leitura até lá.
+        </p>
+      )}
+      <div
+        className="mt-4 flex flex-wrap gap-2"
+        role="tablist"
+        aria-label="Filtro da fila do Sankhya"
+      >
+        {FILTERS.map((f) => (
+          <Button
+            key={f.id}
+            type="button"
+            role="tab"
+            aria-selected={filter === f.id}
+            size="sm"
+            variant={filter === f.id ? "default" : "outline"}
+            onClick={() => setFilter(f.id)}
+          >
+            {f.label} ({count(f.id)})
+          </Button>
+        ))}
+      </div>
+      <div className="mt-3 overflow-hidden rounded-lg border border-border bg-card">
+        {isLoading ? (
+          <p className="p-6 text-sm text-muted-foreground">Carregando…</p>
+        ) : shown.length === 0 ? (
+          <p className="p-6 text-sm text-muted-foreground">Nenhum veículo neste filtro.</p>
+        ) : (
+          <ul className="divide-y divide-border">
+            {shown.map((c) => (
+              <li
+                key={c.vehicleId}
+                className="flex flex-wrap items-start justify-between gap-3 p-4"
+              >
+                <div className="min-w-0">
+                  <p className="font-display font-bold">{prettyPlate(c.plate)}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {[c.brandModel, c.company, c.codparc ? `Parceiro ${c.codparc}` : null]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Rodado: {c.tipoRodado ?? "—"} · Carroceria: {c.tipoCarroceria ?? "—"}
+                  </p>
+                  {c.missing.length > 0 && !c.queueStatus && (
+                    <p className="mt-1 flex items-start gap-1 text-xs font-semibold text-destructive">
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                      Faltam: {c.missing.join(", ")}
+                    </p>
+                  )}
+                  {c.queueStatus && (
+                    <p className="mt-1 flex items-start gap-1 text-xs font-semibold">
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0" />
+                      {SANKHYA_QUEUE_LABEL[c.queueStatus]}
+                      {c.approvedByEmail ? ` · OK por ${c.approvedByEmail}` : ""}
+                      {c.queueMessage ? ` · ${c.queueMessage}` : ""}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {c.filter === "PRONTOS" && (
+                    <Button
+                      size="sm"
+                      disabled={busy === c.vehicleId || !data?.queueReady}
+                      onClick={() => void act(c, "approve")}
+                    >
+                      OK para cadastrar
+                    </Button>
+                  )}
+                  {c.queueStatus === "AGUARDANDO_ENVIO" || c.queueStatus === "ERRO" ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy === c.vehicleId}
+                      onClick={() => void act(c, "cancel")}
+                    >
+                      Retirar OK
+                    </Button>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
   );
 }

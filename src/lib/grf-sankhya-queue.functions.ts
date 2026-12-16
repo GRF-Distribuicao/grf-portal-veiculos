@@ -3,8 +3,13 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import {
+  SANKHYA_CARROCERIA_OPTIONS,
+  SANKHYA_RODADO_OPTIONS,
+  completableMissing,
   missingSankhyaFields,
   sankhyaFilterOf,
+  withSankhyaComplement,
+  type SankhyaComplement,
   type SankhyaFilter,
   type SankhyaQueueStatus,
 } from "@/lib/grf-sankhya-queue";
@@ -17,6 +22,13 @@ export interface SankhyaCandidate {
   codparc: number | null;
   tipoRodado: string | null;
   tipoCarroceria: string | null;
+  anoFabricacao: number | null;
+  anoModelo: number | null;
+  /** Campos que vieram da tabela do Sankhya (completados pela GRF), não do portal. */
+  fromComplement: string[];
+  /** Campos que a GRF pode completar aqui (rodado, carroceria, anos). */
+  completable: (keyof SankhyaComplement)[];
+  registrationId: string | null;
   missing: string[];
   filter: SankhyaFilter;
   queueStatus: SankhyaQueueStatus | null;
@@ -25,9 +37,132 @@ export interface SankhyaCandidate {
   approvedAt: string | null;
 }
 
+const VEHICLE_FIELDS =
+  "id, plate, brand_model, renavam, chassis, manufacture_year, model_year, tare_kg, lotacao_kg, completion_status, sankhya_registered";
+
 /**
- * Veículos completos ainda sem Sankhya e os que já receberam o OK (migração
- * 26). Só leitura; nada é enviado ao Sankhya.
+ * Monta os candidatos SÓ LENDO: veículo, visão de integração, vínculo, último
+ * cadastro (para abrir o CRLV) e o complemento do Sankhya (migração 28).
+ */
+async function buildCandidates(db: any, vehicles: any[], queueByVehicle: Map<string, any>) {
+  const ids = vehicles.map((v) => String(v.id));
+  if (!ids.length) return [] as SankhyaCandidate[];
+  const [viewResult, linksResult, regsResult, complementResult] = await Promise.all([
+    db
+      .from("vw_integracao_veiculos")
+      .select("vehicle_id, sankhya_tipo_rodado, sankhya_tipo_carroceria, sankhya_codparc")
+      .in("vehicle_id", ids),
+    db
+      .from("transporter_vehicle_links")
+      .select("vehicle_id, transporter_companies(name)")
+      .eq("active", true)
+      .in("vehicle_id", ids),
+    db
+      .from("vehicle_registrations")
+      .select("id, vehicle_id, submitted_at, created_at")
+      .in("vehicle_id", ids)
+      .order("submitted_at", { ascending: false, nullsFirst: false }),
+    db
+      .from("sankhya_vehicle_complement")
+      .select("vehicle_id, tipo_rodado, tipo_carroceria, ano_fabricacao, ano_modelo")
+      .in("vehicle_id", ids),
+  ]);
+  if (viewResult.error) throw viewResult.error;
+  if (linksResult.error) throw linksResult.error;
+  if (regsResult.error) throw regsResult.error;
+  const viewById = new Map(
+    ((viewResult.data ?? []) as any[]).map((r) => [String(r.vehicle_id), r]),
+  );
+  const companyById = new Map(
+    ((linksResult.data ?? []) as any[]).map((l) => [
+      String(l.vehicle_id),
+      (l.transporter_companies?.name as string | undefined) ?? null,
+    ]),
+  );
+  const regById = new Map<string, string>();
+  for (const r of (regsResult.data ?? []) as any[]) {
+    if (!regById.has(String(r.vehicle_id))) regById.set(String(r.vehicle_id), String(r.id));
+  }
+  // Sem a tabela (migração 28 ainda não aplicada), não há complemento.
+  const complementById = new Map(
+    ((complementResult.error ? [] : (complementResult.data ?? [])) as any[]).map((c) => [
+      String(c.vehicle_id),
+      c,
+    ]),
+  );
+
+  return vehicles
+    .map((v) => {
+      const id = String(v.id);
+      const view: any = viewById.get(id) ?? {};
+      const queue: any = queueByVehicle.get(id) ?? null;
+      const complement: any = complementById.get(id) ?? null;
+      const { fields, fromComplement } = withSankhyaComplement(
+        {
+          plate: v.plate ?? null,
+          brand_model: v.brand_model ?? null,
+          sankhya_codparc: view.sankhya_codparc ?? null,
+          sankhya_tipo_rodado: view.sankhya_tipo_rodado ?? null,
+          sankhya_tipo_carroceria: view.sankhya_tipo_carroceria ?? null,
+          renavam: v.renavam ?? null,
+          chassis: v.chassis ?? null,
+          manufacture_year: v.manufacture_year ?? null,
+          model_year: v.model_year ?? null,
+          tare_kg: v.tare_kg == null ? null : Number(v.tare_kg),
+          lotacao_kg: v.lotacao_kg == null ? null : Number(v.lotacao_kg),
+        },
+        complement
+          ? {
+              tipo_rodado: complement.tipo_rodado ?? null,
+              tipo_carroceria: complement.tipo_carroceria ?? null,
+              ano_fabricacao: complement.ano_fabricacao ?? null,
+              ano_modelo: complement.ano_modelo ?? null,
+            }
+          : null,
+      );
+      const missing = missingSankhyaFields(fields);
+      const queueStatus = (queue?.status as SankhyaQueueStatus | undefined) ?? null;
+      const candidate: SankhyaCandidate = {
+        vehicleId: id,
+        plate: String(v.plate ?? ""),
+        brandModel: v.brand_model ?? null,
+        company: companyById.get(id) ?? null,
+        codparc: fields.sankhya_codparc,
+        tipoRodado: fields.sankhya_tipo_rodado,
+        tipoCarroceria: fields.sankhya_tipo_carroceria,
+        anoFabricacao: fields.manufacture_year,
+        anoModelo: fields.model_year,
+        fromComplement,
+        completable: completableMissing({
+          ...fields,
+          // O que já foi completado continua editável na aba.
+          sankhya_tipo_rodado: fromComplement.includes("sankhya_tipo_rodado")
+            ? null
+            : fields.sankhya_tipo_rodado,
+          sankhya_tipo_carroceria: fromComplement.includes("sankhya_tipo_carroceria")
+            ? null
+            : fields.sankhya_tipo_carroceria,
+          manufacture_year: fromComplement.includes("manufacture_year")
+            ? null
+            : fields.manufacture_year,
+          model_year: fromComplement.includes("model_year") ? null : fields.model_year,
+        }),
+        registrationId: regById.get(id) ?? null,
+        missing,
+        filter: sankhyaFilterOf(missing, queueStatus),
+        queueStatus,
+        queueMessage: queue?.message ?? null,
+        approvedByEmail: queue?.approved_by_email ?? null,
+        approvedAt: queue?.approved_at ?? null,
+      };
+      return candidate;
+    })
+    .sort((a, b) => a.plate.localeCompare(b.plate));
+}
+
+/**
+ * Veículos completos ainda sem Sankhya e os que já receberam o OK (migrações
+ * 26 e 28). Só leitura; nada é enviado ao Sankhya.
  */
 export const listSankhyaCandidates = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -40,9 +175,7 @@ export const listSankhyaCandidates = createServerFn({ method: "POST" })
     const [vehiclesResult, queueResult] = await Promise.all([
       db
         .from("vehicles")
-        .select(
-          "id, plate, brand_model, renavam, chassis, manufacture_year, model_year, tare_kg, lotacao_kg",
-        )
+        .select(VEHICLE_FIELDS)
         .eq("completion_status", "COMPLETO")
         .eq("sankhya_registered", false),
       db
@@ -60,80 +193,13 @@ export const listSankhyaCandidates = createServerFn({ method: "POST" })
     if (extraIds.length) {
       const { data: extra, error } = await db
         .from("vehicles")
-        .select(
-          "id, plate, brand_model, renavam, chassis, manufacture_year, model_year, tare_kg, lotacao_kg",
-        )
+        .select(VEHICLE_FIELDS)
         .in("id", extraIds);
       if (error) throw error;
       vehicles.push(...((extra ?? []) as any[]));
     }
 
-    const ids = vehicles.map((v) => String(v.id));
-    const [viewResult, linksResult] = ids.length
-      ? await Promise.all([
-          db
-            .from("vw_integracao_veiculos")
-            .select("vehicle_id, sankhya_tipo_rodado, sankhya_tipo_carroceria, sankhya_codparc")
-            .in("vehicle_id", ids),
-          db
-            .from("transporter_vehicle_links")
-            .select("vehicle_id, transporter_companies(name)")
-            .eq("active", true)
-            .in("vehicle_id", ids),
-        ])
-      : [
-          { data: [], error: null },
-          { data: [], error: null },
-        ];
-    if (viewResult.error) throw viewResult.error;
-    if (linksResult.error) throw linksResult.error;
-    const viewById = new Map(
-      ((viewResult.data ?? []) as any[]).map((r) => [String(r.vehicle_id), r]),
-    );
-    const companyById = new Map(
-      ((linksResult.data ?? []) as any[]).map((l) => [
-        String(l.vehicle_id),
-        (l.transporter_companies?.name as string | undefined) ?? null,
-      ]),
-    );
-
-    const list: SankhyaCandidate[] = vehicles
-      .map((v) => {
-        const id = String(v.id);
-        const view: any = viewById.get(id) ?? {};
-        const queue: any = queueByVehicle.get(id) ?? null;
-        const missing = missingSankhyaFields({
-          plate: v.plate ?? null,
-          brand_model: v.brand_model ?? null,
-          sankhya_codparc: view.sankhya_codparc ?? null,
-          sankhya_tipo_rodado: view.sankhya_tipo_rodado ?? null,
-          sankhya_tipo_carroceria: view.sankhya_tipo_carroceria ?? null,
-          renavam: v.renavam ?? null,
-          chassis: v.chassis ?? null,
-          manufacture_year: v.manufacture_year ?? null,
-          model_year: v.model_year ?? null,
-          tare_kg: v.tare_kg == null ? null : Number(v.tare_kg),
-          lotacao_kg: v.lotacao_kg == null ? null : Number(v.lotacao_kg),
-        });
-        const queueStatus = (queue?.status as SankhyaQueueStatus | undefined) ?? null;
-        return {
-          vehicleId: id,
-          plate: String(v.plate ?? ""),
-          brandModel: v.brand_model ?? null,
-          company: companyById.get(id) ?? null,
-          codparc: view.sankhya_codparc ?? null,
-          tipoRodado: view.sankhya_tipo_rodado ?? null,
-          tipoCarroceria: view.sankhya_tipo_carroceria ?? null,
-          missing,
-          filter: sankhyaFilterOf(missing, queueStatus),
-          queueStatus,
-          queueMessage: queue?.message ?? null,
-          approvedByEmail: queue?.approved_by_email ?? null,
-          approvedAt: queue?.approved_at ?? null,
-        };
-      })
-      .sort((a, b) => a.plate.localeCompare(b.plate));
-
+    const list = await buildCandidates(db, vehicles, queueByVehicle);
     return { list, queueReady: !queueResult.error };
   });
 
@@ -149,20 +215,11 @@ export const approveSankhyaCadastro = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const db = supabaseAdmin as any;
 
-    const [{ data: vehicle }, { data: view }] = await Promise.all([
-      db
-        .from("vehicles")
-        .select(
-          "id, plate, brand_model, renavam, chassis, manufacture_year, model_year, tare_kg, lotacao_kg, completion_status, sankhya_registered",
-        )
-        .eq("id", data.vehicleId)
-        .maybeSingle(),
-      db
-        .from("vw_integracao_veiculos")
-        .select("sankhya_tipo_rodado, sankhya_tipo_carroceria, sankhya_codparc")
-        .eq("vehicle_id", data.vehicleId)
-        .maybeSingle(),
-    ]);
+    const { data: vehicle } = await db
+      .from("vehicles")
+      .select(VEHICLE_FIELDS)
+      .eq("id", data.vehicleId)
+      .maybeSingle();
     if (!vehicle) return { ok: false as const, error: "Veículo não encontrado." };
     if (vehicle.completion_status !== "COMPLETO" || vehicle.sankhya_registered) {
       return {
@@ -170,21 +227,12 @@ export const approveSankhyaCadastro = createServerFn({ method: "POST" })
         error: "Só veículo completo e ainda sem Sankhya pode receber o OK.",
       };
     }
-    const missing = missingSankhyaFields({
-      plate: vehicle.plate,
-      brand_model: vehicle.brand_model,
-      sankhya_codparc: view?.sankhya_codparc ?? null,
-      sankhya_tipo_rodado: view?.sankhya_tipo_rodado ?? null,
-      sankhya_tipo_carroceria: view?.sankhya_tipo_carroceria ?? null,
-      renavam: vehicle.renavam,
-      chassis: vehicle.chassis,
-      manufacture_year: vehicle.manufacture_year,
-      model_year: vehicle.model_year,
-      tare_kg: vehicle.tare_kg == null ? null : Number(vehicle.tare_kg),
-      lotacao_kg: vehicle.lotacao_kg == null ? null : Number(vehicle.lotacao_kg),
-    });
-    if (missing.length) {
-      return { ok: false as const, error: `Faltam dados: ${missing.join(", ")}.` };
+    const [candidate] = await buildCandidates(db, [vehicle], new Map());
+    if (!candidate || candidate.missing.length) {
+      return {
+        ok: false as const,
+        error: `Faltam dados: ${(candidate?.missing ?? []).join(", ")}.`,
+      };
     }
 
     const { data: authUser } = await supabaseAdmin.auth.admin.getUserById(context.userId!);
@@ -204,6 +252,59 @@ export const approveSankhyaCadastro = createServerFn({ method: "POST" })
     );
     if (error)
       return { ok: false as const, error: "Não foi possível registrar o OK. Tente novamente." };
+    return { ok: true as const };
+  });
+
+const year = z.number().int().min(1950).max(2100).nullable().optional();
+const complementSchema = z.object({
+  vehicleId: z.string().uuid(),
+  tipoRodado: z.enum(SANKHYA_RODADO_OPTIONS).nullable().optional(),
+  tipoCarroceria: z.enum(SANKHYA_CARROCERIA_OPTIONS).nullable().optional(),
+  anoFabricacao: year,
+  anoModelo: year,
+});
+
+/**
+ * Grava o que a GRF completou para o Sankhya (migração 28). Grava SÓ na
+ * tabela do Sankhya: nunca em vehicles nem em vehicle_registrations.
+ */
+export const saveSankhyaComplement = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => complementSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { assertGrfUser } = await import("@/lib/grf-auth.server");
+    await assertGrfUser(context.userId);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const db = supabaseAdmin as any;
+
+    const { data: vehicle } = await db
+      .from("vehicles")
+      .select("id")
+      .eq("id", data.vehicleId)
+      .maybeSingle();
+    if (!vehicle) return { ok: false as const, error: "Veículo não encontrado." };
+    if (data.anoFabricacao && data.anoModelo && data.anoModelo < data.anoFabricacao) {
+      return {
+        ok: false as const,
+        error: "O ano do modelo não pode ser menor que o de fabricação.",
+      };
+    }
+
+    const { data: authUser } = await supabaseAdmin.auth.admin.getUserById(context.userId!);
+    const { error } = await db.from("sankhya_vehicle_complement").upsert(
+      {
+        vehicle_id: data.vehicleId,
+        tipo_rodado: data.tipoRodado ?? null,
+        tipo_carroceria: data.tipoCarroceria ?? null,
+        ano_fabricacao: data.anoFabricacao ?? null,
+        ano_modelo: data.anoModelo ?? null,
+        filled_by: context.userId,
+        filled_by_email: authUser?.user?.email ?? null,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "vehicle_id" },
+    );
+    if (error) return { ok: false as const, error: "Não foi possível salvar. Tente novamente." };
     return { ok: true as const };
   });
 

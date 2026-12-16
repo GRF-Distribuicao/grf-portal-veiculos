@@ -11,12 +11,18 @@ import { prettyPlate } from "@/lib/grf-domain";
 import { Button } from "@/components/ui/button";
 import {
   approveSankhyaCadastro,
+  saveSankhyaComplement,
   cancelSankhyaCadastro,
   getSankhyaSyncStatus,
   listSankhyaCandidates,
   type SankhyaCandidate,
 } from "@/lib/grf-sankhya-queue.functions";
-import { SANKHYA_QUEUE_LABEL, type SankhyaFilter } from "@/lib/grf-sankhya-queue";
+import {
+  SANKHYA_CARROCERIA_OPTIONS,
+  SANKHYA_QUEUE_LABEL,
+  SANKHYA_RODADO_OPTIONS,
+  type SankhyaFilter,
+} from "@/lib/grf-sankhya-queue";
 
 export const Route = createFileRoute("/admin/sankhya")({
   head: () => ({
@@ -147,6 +153,7 @@ function SankhyaCandidatesSection() {
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<SankhyaFilter>("PRONTOS");
   const [busy, setBusy] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
   const { data, isLoading } = useQuery({
     queryKey: ["sankhya-candidates"],
     queryFn: () => list(),
@@ -230,8 +237,14 @@ function SankhyaCandidatesSection() {
                       .join(" · ")}
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    Rodado: {c.tipoRodado ?? "—"} · Carroceria: {c.tipoCarroceria ?? "—"}
+                    Rodado: {c.tipoRodado ?? "—"} · Carroceria: {c.tipoCarroceria ?? "—"} · Anos:{" "}
+                    {c.anoFabricacao ?? "—"}/{c.anoModelo ?? "—"}
                   </p>
+                  {c.fromComplement.length > 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      Completado pela GRF só para o Sankhya (o portal não muda).
+                    </p>
+                  )}
                   {c.missing.length > 0 && !c.queueStatus && (
                     <p className="mt-1 flex items-start gap-1 text-xs font-semibold text-destructive">
                       <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
@@ -248,6 +261,15 @@ function SankhyaCandidatesSection() {
                   )}
                 </div>
                 <div className="flex items-center gap-2">
+                  {!c.queueStatus && c.completable.length > 0 && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setEditing(editing === c.vehicleId ? null : c.vehicleId)}
+                    >
+                      {editing === c.vehicleId ? "Fechar" : "Completar dados"}
+                    </Button>
+                  )}
                   {c.filter === "PRONTOS" && (
                     <Button
                       size="sm"
@@ -268,6 +290,15 @@ function SankhyaCandidatesSection() {
                     </Button>
                   ) : null}
                 </div>
+                {editing === c.vehicleId && (
+                  <ComplementForm
+                    candidate={c}
+                    onSaved={async () => {
+                      setEditing(null);
+                      await queryClient.invalidateQueries({ queryKey: ["sankhya-candidates"] });
+                    }}
+                  />
+                )}
               </li>
             ))}
           </ul>
@@ -355,5 +386,142 @@ function SankhyaSyncSection() {
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * Completa, SÓ para o Sankhya, o que falta no portal (migração 28). Grava numa
+ * tabela própria: o cadastro, o veículo e a aprovação no portal não mudam.
+ */
+function ComplementForm({
+  candidate,
+  onSaved,
+}: {
+  candidate: SankhyaCandidate;
+  onSaved: () => Promise<void>;
+}) {
+  const save = useServerFn(saveSankhyaComplement);
+  const own = (field: string, value: string | number | null) =>
+    candidate.fromComplement.includes(field) && value != null ? String(value) : "";
+  const [rodado, setRodado] = useState(own("sankhya_tipo_rodado", candidate.tipoRodado));
+  const [carroceria, setCarroceria] = useState(
+    own("sankhya_tipo_carroceria", candidate.tipoCarroceria),
+  );
+  const [anoFab, setAnoFab] = useState(own("manufacture_year", candidate.anoFabricacao));
+  const [anoMod, setAnoMod] = useState(own("model_year", candidate.anoModelo));
+  const [saving, setSaving] = useState(false);
+  const show = (key: string) => candidate.completable.includes(key as never);
+  const id = candidate.vehicleId;
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const result = await save({
+        data: {
+          vehicleId: id,
+          tipoRodado: (rodado || null) as (typeof SANKHYA_RODADO_OPTIONS)[number] | null,
+          tipoCarroceria: (carroceria || null) as
+            (typeof SANKHYA_CARROCERIA_OPTIONS)[number] | null,
+          anoFabricacao: anoFab ? Number(anoFab) : null,
+          anoModelo: anoMod ? Number(anoMod) : null,
+        },
+      });
+      if (!result.ok) {
+        toast.error(result.error);
+        return;
+      }
+      toast.success(`Dados do Sankhya salvos para ${prettyPlate(candidate.plate)}.`);
+      await onSaved();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const fieldClass = "mt-1 w-full rounded-md border border-border bg-background px-2 py-2 text-sm";
+  return (
+    <form
+      onSubmit={submit}
+      className="w-full rounded-md border border-border bg-surface p-3 text-sm"
+    >
+      <p className="text-xs text-muted-foreground">
+        Só para o Sankhya: estes dados ficam numa tabela da integração e não alteram o portal.
+        {candidate.registrationId && (
+          <>
+            {" "}
+            Confira os anos no CRLV:{" "}
+            <Link to="/admin/$id" params={{ id: candidate.registrationId }} className="underline">
+              abrir o cadastro e os anexos
+            </Link>
+            .
+          </>
+        )}
+      </p>
+      <div className="mt-3 grid gap-3 sm:grid-cols-4">
+        {show("tipo_rodado") && (
+          <label className="text-xs font-semibold">
+            Tipo de rodado
+            <select
+              className={fieldClass}
+              value={rodado}
+              onChange={(e) => setRodado(e.target.value)}
+            >
+              <option value="">Selecione</option>
+              {SANKHYA_RODADO_OPTIONS.map((o) => (
+                <option key={o} value={o}>
+                  {o}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {show("tipo_carroceria") && (
+          <label className="text-xs font-semibold">
+            Tipo de carroceria
+            <select
+              className={fieldClass}
+              value={carroceria}
+              onChange={(e) => setCarroceria(e.target.value)}
+            >
+              <option value="">Selecione</option>
+              {SANKHYA_CARROCERIA_OPTIONS.map((o) => (
+                <option key={o} value={o}>
+                  {o}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {show("ano_fabricacao") && (
+          <label className="text-xs font-semibold">
+            Ano de fabricação
+            <input
+              className={fieldClass}
+              inputMode="numeric"
+              maxLength={4}
+              value={anoFab}
+              onChange={(e) => setAnoFab(e.target.value.replace(/\D/g, ""))}
+            />
+          </label>
+        )}
+        {show("ano_modelo") && (
+          <label className="text-xs font-semibold">
+            Ano do modelo
+            <input
+              className={fieldClass}
+              inputMode="numeric"
+              maxLength={4}
+              value={anoMod}
+              onChange={(e) => setAnoMod(e.target.value.replace(/\D/g, ""))}
+            />
+          </label>
+        )}
+      </div>
+      <div className="mt-3 flex justify-end">
+        <Button type="submit" size="sm" disabled={saving}>
+          {saving ? "Salvando…" : "Salvar para o Sankhya"}
+        </Button>
+      </div>
+    </form>
   );
 }

@@ -235,6 +235,16 @@ export const approveSankhyaCadastro = createServerFn({ method: "POST" })
       };
     }
 
+    // Não refaz o OK de quem já está sendo enviado ou já foi para o Sankhya.
+    const { data: current } = await db
+      .from("sankhya_integration_queue")
+      .select("status")
+      .eq("vehicle_id", vehicle.id)
+      .maybeSingle();
+    if (current && !["AGUARDANDO_ENVIO", "ERRO"].includes(current.status)) {
+      return { ok: false as const, error: "Este veículo já foi enviado ao Sankhya." };
+    }
+
     const { data: authUser } = await supabaseAdmin.auth.admin.getUserById(context.userId!);
     const now = new Date().toISOString();
     const { error } = await db.from("sankhya_integration_queue").upsert(
@@ -283,6 +293,15 @@ export const saveSankhyaComplement = createServerFn({ method: "POST" })
       .eq("id", data.vehicleId)
       .maybeSingle();
     if (!vehicle) return { ok: false as const, error: "Veículo não encontrado." };
+    // O que recebeu o OK é o que vai ser enviado: para mudar, retire o OK antes.
+    const { data: queued } = await db
+      .from("sankhya_integration_queue")
+      .select("status")
+      .eq("vehicle_id", data.vehicleId)
+      .maybeSingle();
+    if (queued) {
+      return { ok: false as const, error: "Retire o OK antes de mudar os dados para o Sankhya." };
+    }
     if (data.anoFabricacao && data.anoModelo && data.anoModelo < data.anoFabricacao) {
       return {
         ok: false as const,

@@ -1,4 +1,5 @@
-// Consulta diária dos veículos no Sankhya (parte 1: só consulta e marca).
+// Consulta diária dos veículos no Sankhya (parte 1: só consulta e marca) e
+// cadastro de um veículo por vez (parte 2, modo "cadastrar").
 //
 // POST com o header x-sync-token (segredo SANKHYA_SYNC_TOKEN). Corpo:
 //   { "modo": "ping" | "simular" | "aplicar", "origem": "manual" | "agendada" }
@@ -8,16 +9,26 @@
 //            que já existe no Sankhya (procurado pela placa na última leitura
 //            diária), para conhecer os nomes e o formato dos campos. Não grava
 //            nada em lugar nenhum (nem no Sankhya, nem no portal, nem no log).
+//   { "modo": "cadastrar", "placa": "ABC1D23", "enviar": false | true }
+// - cadastrar: UM veículo que recebeu o OK na aba Integração.
+//            enviar=false (padrão): só mostra o que seria enviado e confere a
+//            placa no Sankhya. Não grava nada.
+//            enviar=true: trava a fila (ENVIANDO), confere de novo a placa no
+//            Sankhya, cadastra (CRUDServiceProvider.saveRecord), relê o que
+//            ficou gravado e, só no portal, marca sankhya_registered = true.
+//            Nunca grava em vehicle_registrations nem em outro campo de
+//            vehicles. O código do Sankhya fica só na fila.
 // - simular: lê os veículos do Sankhya, grava a leitura e o resultado, e NÃO
 //            muda nenhum veículo do portal (padrão).
 // - aplicar: igual, e marca sankhya_registered = true nos veículos do portal
 //            cuja placa existe ATIVA no Sankhya. Nunca desmarca.
-// Não cadastra nada no Sankhya: só lê a entidade de veículos.
+// Os modos ping, inspecionar, simular e aplicar não cadastram nada no Sankhya.
 //
 // Segredos: SANKHYA_USER, SANKHYA_PASS, SANKHYA_SYNC_TOKEN (e opcional
 // SANKHYA_URL). Separados dos da Central de Devoluções.
 import postgres from "npm:postgres@3.4.5";
 import { matchVehicles, plateKey, type PortalVehicle, type SankhyaVehicle } from "./matching.ts";
+import { divergencias, juntarComplemento, montarCadastro, type VeiculoPortal } from "./cadastro.ts";
 
 const BASE_URL = Deno.env.get("SANKHYA_URL") ?? "http://sankhya.grfdistribuicao.com.br:60022";
 const LIMITE_MS = 140_000;
@@ -172,6 +183,223 @@ async function inspecionar(placaInformada: unknown) {
   }
 }
 
+// ---------- Cadastrar (parte 2: um veículo por vez) ----------
+const TRAVA_VENCIDA_MIN = 10; // igual ao intervalo da trava no SQL abaixo
+
+// Procura a placa no Sankhya agora (ativos e inativos), além da leitura diária.
+type PlacaSankhya = { codveiculo: number; ativo: string };
+async function placaNoSankhya(sessao: string, chave: string): Promise<PlacaSankhya[]> {
+  // chave já validada como 7 letras/números: seguro dentro da expressão.
+  const comHifen = `${chave.slice(0, 3)}-${chave.slice(3)}`;
+  const j = await sankhya("CRUDServiceProvider.loadRecords", {
+    serviceName: "CRUDServiceProvider.loadRecords",
+    requestBody: {
+      dataSet: {
+        rootEntity: ENTIDADE,
+        includePresentationFields: "N",
+        offsetPage: "0",
+        criteria: { expression: { $: `this.PLACA IN ('${chave}', '${comHifen}')` } },
+        entity: { fieldset: { list: CAMPOS } },
+      },
+    },
+  }, sessao);
+  if (j.status !== "1") throw new Error("Erro ao conferir a placa no Sankhya: " + (j.statusMessage ?? JSON.stringify(j).slice(0, 300)));
+  const ents = j.responseBody?.entities;
+  if (!ents || !ents.entity) return [];
+  let meta = ents.metadata.fields.field;
+  if (!Array.isArray(meta)) meta = [meta];
+  const nomes: string[] = meta.map((f: any) => f.name);
+  const lista = Array.isArray(ents.entity) ? ents.entity : [ents.entity];
+  return lista.map((e: any) => {
+    const o: Record<string, string> = {};
+    nomes.forEach((n, i) => { const v = e["f" + i]; o[n] = v && v.$ !== undefined ? String(v.$) : ""; });
+    return { codveiculo: Number.parseInt(o.CODVEICULO, 10), ativo: String(o.ATIVO ?? "").trim().toUpperCase() };
+  });
+}
+
+async function lerRegistro(sessao: string, codveiculo: number, lista: string) {
+  const j = await sankhya("CRUDServiceProvider.loadRecords", {
+    serviceName: "CRUDServiceProvider.loadRecords",
+    requestBody: {
+      dataSet: {
+        rootEntity: ENTIDADE,
+        includePresentationFields: "N",
+        offsetPage: "0",
+        criteria: { expression: { $: `this.CODVEICULO = ${codveiculo}` } },
+        entity: { fieldset: { list: lista } },
+      },
+    },
+  }, sessao);
+  if (j.status !== "1") return null;
+  const ents = j.responseBody?.entities;
+  if (!ents || !ents.entity) return null;
+  let meta = ents.metadata.fields.field;
+  if (!Array.isArray(meta)) meta = [meta];
+  const nomes: string[] = meta.map((f: any) => f.name);
+  const e = Array.isArray(ents.entity) ? ents.entity[0] : ents.entity;
+  const o: Record<string, string | null> = {};
+  nomes.forEach((n, i) => { const v = e["f" + i]; o[n] = v && v.$ !== undefined ? String(v.$) : null; });
+  return o;
+}
+
+async function salvarNoSankhya(sessao: string, campos: Record<string, string>) {
+  const localFields: Record<string, { $: string }> = {};
+  for (const [k, v] of Object.entries(campos)) localFields[k] = { $: v };
+  const j = await sankhya("CRUDServiceProvider.saveRecord", {
+    serviceName: "CRUDServiceProvider.saveRecord",
+    requestBody: {
+      dataSet: {
+        rootEntity: ENTIDADE,
+        includePresentationFields: "N",
+        dataRow: { localFields },
+        entity: { fieldset: { list: "CODVEICULO,PLACA" } },
+      },
+    },
+  }, sessao);
+  if (j.status !== "1") throw new Error("O Sankhya recusou o cadastro: " + (j.statusMessage ?? JSON.stringify(j).slice(0, 500)));
+  const ents = j.responseBody?.entities;
+  const e = ents?.entity ? (Array.isArray(ents.entity) ? ents.entity[0] : ents.entity) : null;
+  let meta = ents?.metadata?.fields?.field ?? [];
+  if (!Array.isArray(meta)) meta = [meta];
+  const idx = meta.findIndex((f: any) => f.name === "CODVEICULO");
+  const bruto = e && idx >= 0 ? e["f" + idx]?.$ : undefined;
+  const cod = Number.parseInt(String(bruto ?? ""), 10);
+  return Number.isSafeInteger(cod) && cod > 0 ? cod : null;
+}
+
+async function cadastrar(placaInformada: unknown, enviar: boolean) {
+  const chave = plateKey(String(placaInformada ?? ""));
+  if (!/^[A-Z0-9]{7}$/.test(chave)) return json({ erro: "Informe a placa com 7 letras/números." }, 400);
+
+  // 1) Portal: SÓ LEITURA. Veículo, visão de integração, complemento e fila.
+  const linhas = await sql`
+    select v.id, v.plate, v.brand_model, v.renavam, v.chassis, v.manufacture_year, v.model_year,
+           v.tare_kg, v.lotacao_kg, v.rntrc, v.color, v.engine_number,
+           v.completion_status, v.sankhya_registered,
+           vi.sankhya_tipo_rodado, vi.sankhya_tipo_carroceria, vi.sankhya_codparc,
+           c.tipo_rodado, c.tipo_carroceria, c.ano_fabricacao, c.ano_modelo,
+           q.status as fila_status, q.updated_at as fila_atualizada
+      from public.vehicles v
+      join public.sankhya_integration_queue q on q.vehicle_id = v.id
+      left join public.vw_integracao_veiculos vi on vi.vehicle_id = v.id
+      left join public.sankhya_vehicle_complement c on c.vehicle_id = v.id
+     where upper(regexp_replace(v.plate, '[^A-Za-z0-9]', '', 'g')) = ${chave}`;
+  if (!linhas.length) return json({ erro: `Placa ${chave} não está na fila (sem OK na aba Integração).` }, 404);
+  if (linhas.length > 1) return json({ erro: `Placa ${chave} aparece mais de uma vez no portal; nada foi enviado.` }, 409);
+  const r: any = linhas[0];
+  const vehicleId: string = r.id;
+
+  if (r.completion_status !== "COMPLETO") return json({ erro: "O veículo não está COMPLETO no portal; nada foi enviado." }, 409);
+  if (r.sankhya_registered === true) return json({ erro: "O portal já marca este veículo como cadastrado no Sankhya; nada foi enviado." }, 409);
+  const travaVencida = r.fila_status === "ENVIANDO" &&
+    Date.now() - new Date(r.fila_atualizada).getTime() > TRAVA_VENCIDA_MIN * 60_000;
+  if (!["AGUARDANDO_ENVIO", "ERRO"].includes(r.fila_status) && !travaVencida) {
+    return json({ erro: `Na fila com status ${r.fila_status}; nada foi enviado.` }, 409);
+  }
+
+  const portal: VeiculoPortal = {
+    plate: r.plate, brand_model: r.brand_model, renavam: r.renavam, chassis: r.chassis,
+    manufacture_year: r.manufacture_year, model_year: r.model_year,
+    sankhya_tipo_rodado: r.sankhya_tipo_rodado, sankhya_tipo_carroceria: r.sankhya_tipo_carroceria,
+    sankhya_codparc: r.sankhya_codparc, tare_kg: r.tare_kg, lotacao_kg: r.lotacao_kg,
+    rntrc: r.rntrc, color: r.color, engine_number: r.engine_number,
+  };
+  const complemento = r.tipo_rodado || r.tipo_carroceria || r.ano_fabricacao || r.ano_modelo
+    ? { tipo_rodado: r.tipo_rodado, tipo_carroceria: r.tipo_carroceria, ano_fabricacao: r.ano_fabricacao, ano_modelo: r.ano_modelo }
+    : null;
+  const { dados, doComplemento } = juntarComplemento(portal, complemento);
+  const { campos, faltando, avisos } = montarCadastro(dados);
+  if (faltando.length) return json({ placa: chave, erro: "Faltam dados; nada foi enviado.", faltando, campos }, 422);
+
+  // 2) Leitura diária (portal) + Sankhya agora.
+  const naLeitura = await sql`select codveiculo, ativo from public.sankhya_vehicle_snapshot where plate_key = ${chave}`;
+  const sessao = await login();
+  try {
+    let noSankhya = await placaNoSankhya(sessao, chave);
+
+    if (!enviar) {
+      return json({
+        simulacao: true, placa: chave, nada_foi_gravado: true,
+        ja_existe_no_sankhya: noSankhya, na_leitura_diaria: naLeitura,
+        campos_que_seriam_enviados: campos, vindos_do_complemento: doComplemento, avisos,
+      });
+    }
+
+    // 3) Trava: só um envio por veículo.
+    const travado = await sql`update public.sankhya_integration_queue
+         set status = 'ENVIANDO', message = null, updated_at = now()
+       where vehicle_id = ${vehicleId}
+         and (status in ('AGUARDANDO_ENVIO', 'ERRO')
+              or (status = 'ENVIANDO' and updated_at < now() - interval '10 minutes'))
+       returning vehicle_id`;
+    if (!travado.length) return json({ erro: "Outro envio deste veículo está em andamento; nada foi enviado." }, 409);
+
+    const erroNaFila = async (msg: string) => {
+      await sql`update public.sankhya_integration_queue set status = 'ERRO', message = ${msg}, updated_at = now()
+        where vehicle_id = ${vehicleId} and status = 'ENVIANDO'`;
+    };
+
+    try {
+      // 4) Confere de novo, já com a trava.
+      noSankhya = await placaNoSankhya(sessao, chave);
+      const ativo = noSankhya.find((s) => s.ativo === "S" && Number.isSafeInteger(s.codveiculo));
+      if (ativo) {
+        // Mesma regra da consulta diária: placa idêntica ativa no Sankhya -> true.
+        await sql.begin(async (tx: any) => {
+          await tx`update public.vehicles set sankhya_registered = true
+            where id = ${vehicleId} and sankhya_registered = false`;
+          await tx`update public.sankhya_integration_queue
+            set status = 'JA_EXISTIA', codveiculo_sankhya = ${ativo.codveiculo},
+                message = ${"Placa já cadastrada no Sankhya; nada foi enviado."}, updated_at = now()
+            where vehicle_id = ${vehicleId}`;
+        });
+        return json({ placa: chave, resultado: "JA_EXISTIA", codveiculo: ativo.codveiculo, nada_foi_enviado: true });
+      }
+      if (noSankhya.length || naLeitura.length) {
+        const msg = "A placa existe no Sankhya (inativa ou na leitura diária); confira lá antes de enviar.";
+        await erroNaFila(msg);
+        return json({ placa: chave, resultado: "ERRO", erro: msg, no_sankhya: noSankhya, na_leitura_diaria: naLeitura }, 409);
+      }
+
+      // 5) Cadastra.
+      let codveiculo = await salvarNoSankhya(sessao, campos);
+      if (!codveiculo) {
+        const depois = await placaNoSankhya(sessao, chave);
+        codveiculo = depois.find((s) => Number.isSafeInteger(s.codveiculo))?.codveiculo ?? null;
+      }
+      if (!codveiculo) throw new Error("O Sankhya respondeu OK, mas o veículo não foi encontrado depois; confira lá.");
+
+      // 6) Relê o que ficou gravado.
+      const gravado = await lerRegistro(sessao, codveiculo, Object.keys(campos).join(","));
+      const diferencas = gravado ? divergencias(campos, gravado) : null;
+
+      // 7) Portal: só a marca true. Fila: CADASTRADO + o que foi enviado.
+      const msg = diferencas && diferencas.length
+        ? `Cadastrado; conferir no Sankhya: ${diferencas.map((d) => d.campo).join(", ")}.`
+        : "Cadastrado pelo portal.";
+      await sql.begin(async (tx: any) => {
+        await tx`update public.vehicles set sankhya_registered = true
+          where id = ${vehicleId} and sankhya_registered = false`;
+        await tx`update public.sankhya_integration_queue
+          set status = 'CADASTRADO', codveiculo_sankhya = ${codveiculo}, message = ${msg},
+              sent_at = now(), sent_payload = ${sql.json(campos)}, updated_at = now()
+          where vehicle_id = ${vehicleId}`;
+      });
+      return json({
+        placa: chave, resultado: "CADASTRADO", codveiculo, campos_enviados: campos,
+        conferencia: gravado ? { divergencias: diferencas } : "não foi possível reler o registro",
+        vindos_do_complemento: doComplemento, avisos,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await erroNaFila(msg.slice(0, 500));
+      return json({ placa: chave, resultado: "ERRO", erro: msg }, 502);
+    }
+  } finally {
+    await logout(sessao);
+  }
+}
+
 // ---------- Execução ----------
 async function executar(modo: "simular" | "aplicar", origem: string) {
   const emCurso = await sql`select id from public.sankhya_vehicle_sync_runs
@@ -267,6 +495,7 @@ async function tratar(req: Request): Promise<Response> {
     }
   }
   if (corpo.modo === "inspecionar") return inspecionar(corpo.placa);
+  if (corpo.modo === "cadastrar") return cadastrar(corpo.placa, corpo.enviar === true);
   return executar(corpo.modo === "aplicar" ? "aplicar" : "simular", origem);
 }
 

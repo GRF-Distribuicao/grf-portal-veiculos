@@ -8,7 +8,8 @@
  * primeiro envio de teste).
  */
 
-export type SankhyaQueueStatus = "AGUARDANDO_ENVIO" | "CADASTRADO" | "JA_EXISTIA" | "ERRO";
+export type SankhyaQueueStatus =
+  "AGUARDANDO_ENVIO" | "ENVIANDO" | "CADASTRADO" | "JA_EXISTIA" | "ERRO";
 
 export interface SankhyaCandidateFields {
   plate: string | null;
@@ -62,6 +63,7 @@ export function sankhyaFilterOf(
 
 export const SANKHYA_QUEUE_LABEL: Record<SankhyaQueueStatus, string> = {
   AGUARDANDO_ENVIO: "OK dado · aguardando envio",
+  ENVIANDO: "Enviando ao Sankhya",
   CADASTRADO: "Cadastrado no Sankhya",
   JA_EXISTIA: "Já existia no Sankhya",
   ERRO: "Erro no envio",

@@ -4,11 +4,15 @@
 // POST com o header x-sync-token (segredo SANKHYA_SYNC_TOKEN). Corpo:
 //   { "modo": "ping" | "simular" | "aplicar", "origem": "manual" | "agendada" }
 //   { "modo": "inspecionar", "placa": "ABC1D23" }
+//   { "modo": "inspecionar_cidade", "codcid": 3335 }
 // - ping:    testa se o Sankhya responde e se os segredos existem.
 // - inspecionar: só leitura. Devolve todos os campos do registro de UM veículo
 //            que já existe no Sankhya (procurado pela placa na última leitura
 //            diária), para conhecer os nomes e o formato dos campos. Não grava
 //            nada em lugar nenhum (nem no Sankhya, nem no portal, nem no log).
+// - inspecionar_cidade: só leitura. Devolve todos os campos de UMA cidade do
+//            Sankhya pelo código (CODCID), para conhecer o cadastro de cidades.
+//            Não grava nada.
 //   { "modo": "cadastrar", "placa": "ABC1D23", "enviar": false | true }
 // - cadastrar: UM veículo que recebeu o OK na aba Integração.
 //            enviar=false (padrão): só mostra o que seria enviado e confere a
@@ -22,7 +26,8 @@
 //            muda nenhum veículo do portal (padrão).
 // - aplicar: igual, e marca sankhya_registered = true nos veículos do portal
 //            cuja placa existe ATIVA no Sankhya. Nunca desmarca.
-// Os modos ping, inspecionar, simular e aplicar não cadastram nada no Sankhya.
+// Os modos ping, inspecionar, inspecionar_cidade, simular e aplicar não
+// cadastram nada no Sankhya.
 //
 // Segredos: SANKHYA_USER, SANKHYA_PASS, SANKHYA_SYNC_TOKEN (e opcional
 // SANKHYA_URL). Separados dos da Central de Devoluções.
@@ -178,6 +183,46 @@ async function inspecionar(placaInformada: unknown) {
       total_de_campos: nomes.length,
       campos,
     });
+  } finally {
+    await logout(sessao);
+  }
+}
+
+// ---------- Inspecionar cidade (só leitura, uma cidade) ----------
+// Lê todos os campos ("*") de uma única cidade, pelo CODCID. Nada é gravado.
+async function inspecionarCidade(codigoInformado: unknown) {
+  const codcid = Number(codigoInformado);
+  if (!Number.isSafeInteger(codcid) || codcid <= 0) return json({ erro: "Informe o codcid (número inteiro)." }, 400);
+
+  const sessao = await login();
+  try {
+    const j = await sankhya("CRUDServiceProvider.loadRecords", {
+      serviceName: "CRUDServiceProvider.loadRecords",
+      requestBody: {
+        dataSet: {
+          rootEntity: "Cidade",
+          includePresentationFields: "S",
+          offsetPage: "0",
+          criteria: { expression: { $: `this.CODCID = ${codcid}` } },
+          entity: { fieldset: { list: "*" } },
+        },
+      },
+    }, sessao);
+    if (j.status !== "1") {
+      return json({ erro: "O Sankhya recusou a leitura: " + (j.statusMessage ?? JSON.stringify(j).slice(0, 300)) }, 502);
+    }
+    const ents = j.responseBody?.entities;
+    if (!ents || !ents.entity) return json({ erro: `O Sankhya não devolveu a cidade ${codcid}.` }, 404);
+    let meta = ents.metadata.fields.field;
+    if (!Array.isArray(meta)) meta = [meta];
+    const nomes: string[] = meta.map((f: any) => f.name);
+    const e = Array.isArray(ents.entity) ? ents.entity[0] : ents.entity;
+    const campos: Record<string, string | null> = {};
+    nomes.forEach((n, i) => {
+      const v = e["f" + i];
+      campos[n] = v && v.$ !== undefined ? String(v.$) : null;
+    });
+    return json({ codcid, total_de_campos: nomes.length, campos });
   } finally {
     await logout(sessao);
   }
@@ -495,6 +540,7 @@ async function tratar(req: Request): Promise<Response> {
     }
   }
   if (corpo.modo === "inspecionar") return inspecionar(corpo.placa);
+  if (corpo.modo === "inspecionar_cidade") return inspecionarCidade(corpo.codcid);
   if (corpo.modo === "cadastrar") return cadastrar(corpo.placa, corpo.enviar === true);
   return executar(corpo.modo === "aplicar" ? "aplicar" : "simular", origem);
 }

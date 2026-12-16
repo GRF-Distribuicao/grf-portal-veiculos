@@ -231,3 +231,57 @@ export const cancelSankhyaCadastro = createServerFn({ method: "POST" })
       };
     return { ok: true as const };
   });
+
+export interface SankhyaSyncSummary {
+  id: number;
+  mode: "simular" | "aplicar";
+  origin: string;
+  status: "executando" | "ok" | "erro";
+  startedAt: string;
+  finishedAt: string | null;
+  readCount: number | null;
+  foundCount: number | null;
+  markedCount: number | null;
+  inactive: string[];
+  notFound: string[];
+  markedButMissing: string[];
+  error: string | null;
+}
+
+/** Última consulta de veículos no Sankhya (migração 27). Só leitura. */
+export const getSankhyaSyncStatus = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const { assertGrfUser } = await import("@/lib/grf-auth.server");
+    await assertGrfUser(context.userId);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const db = supabaseAdmin as any;
+    const { data, error } = await db
+      .from("sankhya_vehicle_sync_runs")
+      .select(
+        "id, mode, origin, status, started_at, finished_at, read_count, found_count, marked_count, details, error",
+      )
+      .order("id", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    // Sem a tabela (migração 27 ainda não aplicada) ou sem execução: nada a mostrar.
+    if (error || !data) return { last: null as SankhyaSyncSummary | null };
+    const plates = (list: unknown) =>
+      Array.isArray(list) ? list.map((item: any) => String(item?.plate ?? "")).filter(Boolean) : [];
+    const last: SankhyaSyncSummary = {
+      id: Number(data.id),
+      mode: data.mode,
+      origin: data.origin,
+      status: data.status,
+      startedAt: data.started_at,
+      finishedAt: data.finished_at ?? null,
+      readCount: data.read_count ?? null,
+      foundCount: data.found_count ?? null,
+      markedCount: data.marked_count ?? null,
+      inactive: plates(data.details?.inativos_no_sankhya),
+      notFound: plates(data.details?.nao_encontrados),
+      markedButMissing: plates(data.details?.marcados_sem_sankhya),
+      error: data.error ?? null,
+    };
+    return { last };
+  });

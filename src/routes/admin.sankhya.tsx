@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import {
   approveSankhyaCadastro,
   cancelSankhyaCadastro,
+  getSankhyaSyncStatus,
   listSankhyaCandidates,
   type SankhyaCandidate,
 } from "@/lib/grf-sankhya-queue.functions";
@@ -123,18 +124,7 @@ function SankhyaPage() {
         </div>
       </section>
 
-      <section className="mt-8 grid gap-4 sm:grid-cols-3">
-        {[
-          { t: "Endpoint", v: "Não configurado" },
-          { t: "Credenciais", v: "Pendentes" },
-          { t: "Última sincronização", v: "Nunca" },
-        ].map((c) => (
-          <div key={c.t} className="rounded-lg border border-border bg-card p-4">
-            <p className="text-xs font-semibold text-muted-foreground">{c.t}</p>
-            <p className="mt-1 font-semibold">{c.v}</p>
-          </div>
-        ))}
-      </section>
+      <SankhyaSyncSection />
     </main>
   );
 }
@@ -283,6 +273,87 @@ function SankhyaCandidatesSection() {
           </ul>
         )}
       </div>
+    </section>
+  );
+}
+
+function formatDateTime(value: string | null) {
+  if (!value) return "—";
+  return new Date(value).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
+}
+
+/**
+ * Resultado da última consulta de veículos no Sankhya (função
+ * sankhya-veiculos, migração 27). Só leitura: a consulta roda pela função.
+ */
+function SankhyaSyncSection() {
+  const status = useServerFn(getSankhyaSyncStatus);
+  const { data } = useQuery({ queryKey: ["sankhya-sync-status"], queryFn: () => status() });
+  const last = data?.last ?? null;
+
+  const cards = [
+    {
+      t: "Consulta de veículos no Sankhya",
+      v: last
+        ? last.mode === "aplicar"
+          ? "Ativa (marca no portal)"
+          : "Simulação (não marca)"
+        : "Ainda não executada",
+    },
+    {
+      t: "Última consulta",
+      v: last
+        ? `${formatDateTime(last.finishedAt ?? last.startedAt)} · ${last.status === "ok" ? "concluída" : last.status === "erro" ? "com erro" : "em andamento"}`
+        : "Nunca",
+    },
+    {
+      t: "Resultado",
+      v:
+        last && last.status === "ok"
+          ? `${last.readCount ?? 0} lidos · ${last.foundCount ?? 0} já existiam · ${last.markedCount ?? 0} marcados`
+          : "—",
+    },
+  ];
+
+  return (
+    <section className="mt-8">
+      <div className="grid gap-4 sm:grid-cols-3">
+        {cards.map((c) => (
+          <div key={c.t} className="rounded-lg border border-border bg-card p-4">
+            <p className="text-xs font-semibold text-muted-foreground">{c.t}</p>
+            <p className="mt-1 font-semibold">{c.v}</p>
+          </div>
+        ))}
+      </div>
+      {last?.status === "erro" && last.error && (
+        <p className="mt-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
+          Erro: {last.error}
+        </p>
+      )}
+      {last?.status === "ok" && (
+        <div className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
+          <div className="rounded-lg border border-border bg-card p-4">
+            <p className="font-semibold">Não encontrados no Sankhya ({last.notFound.length})</p>
+            <p className="mt-1 text-muted-foreground">
+              {last.notFound.map(prettyPlate).join(", ") || "Nenhum"}
+            </p>
+          </div>
+          <div className="rounded-lg border border-border bg-card p-4">
+            <p className="font-semibold">Inativos no Sankhya ({last.inactive.length})</p>
+            <p className="mt-1 text-muted-foreground">
+              {last.inactive.map(prettyPlate).join(", ") || "Nenhum"}
+            </p>
+          </div>
+          <div className="rounded-lg border border-border bg-card p-4">
+            <p className="font-semibold">
+              Marcados no portal, sem placa no Sankhya ({last.markedButMissing.length})
+            </p>
+            <p className="mt-1 text-muted-foreground">
+              {last.markedButMissing.map(prettyPlate).join(", ") || "Nenhum"}
+            </p>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

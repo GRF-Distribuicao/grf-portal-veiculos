@@ -2,7 +2,12 @@
 //
 // POST com o header x-sync-token (segredo SANKHYA_SYNC_TOKEN). Corpo:
 //   { "modo": "ping" | "simular" | "aplicar", "origem": "manual" | "agendada" }
+//   { "modo": "inspecionar", "placa": "ABC1D23" }
 // - ping:    testa se o Sankhya responde e se os segredos existem.
+// - inspecionar: só leitura. Devolve todos os campos do registro de UM veículo
+//            que já existe no Sankhya (procurado pela placa na última leitura
+//            diária), para conhecer os nomes e o formato dos campos. Não grava
+//            nada em lugar nenhum (nem no Sankhya, nem no portal, nem no log).
 // - simular: lê os veículos do Sankhya, grava a leitura e o resultado, e NÃO
 //            muda nenhum veículo do portal (padrão).
 // - aplicar: igual, e marca sankhya_registered = true nos veículos do portal
@@ -114,6 +119,59 @@ async function lerVeiculosSankhya(inicio: number): Promise<SankhyaVehicle[]> {
   }
 }
 
+// ---------- Inspecionar (só leitura, um veículo) ----------
+// Lê todos os campos ("*") de um único registro, pelo CODVEICULO. Nada é gravado.
+async function inspecionar(placaInformada: unknown) {
+  const chave = plateKey(String(placaInformada ?? ""));
+  if (!/^[A-Z0-9]{7}$/.test(chave)) return json({ erro: "Informe a placa com 7 letras/números." }, 400);
+
+  // Procura na última leitura diária (tabela do portal, só leitura).
+  const achados = await sql`select codveiculo, plate, ativo from public.sankhya_vehicle_snapshot
+    where plate_key = ${chave} order by codveiculo`;
+  if (!achados.length) return json({ erro: `Placa ${chave} não está na última leitura do Sankhya.` }, 404);
+  const codveiculo = Number(achados[0].codveiculo);
+  if (!Number.isSafeInteger(codveiculo)) return json({ erro: "CODVEICULO inválido na leitura." }, 500);
+
+  const sessao = await login();
+  try {
+    const j = await sankhya("CRUDServiceProvider.loadRecords", {
+      serviceName: "CRUDServiceProvider.loadRecords",
+      requestBody: {
+        dataSet: {
+          rootEntity: ENTIDADE,
+          includePresentationFields: "N",
+          offsetPage: "0",
+          criteria: { expression: { $: `this.CODVEICULO = ${codveiculo}` } },
+          entity: { fieldset: { list: "*" } },
+        },
+      },
+    }, sessao);
+    if (j.status !== "1") {
+      return json({ erro: "O Sankhya recusou a leitura: " + (j.statusMessage ?? JSON.stringify(j).slice(0, 300)) }, 502);
+    }
+    const ents = j.responseBody?.entities;
+    if (!ents || !ents.entity) return json({ erro: `O Sankhya não devolveu o veículo ${codveiculo}.` }, 404);
+    let meta = ents.metadata.fields.field;
+    if (!Array.isArray(meta)) meta = [meta];
+    const nomes: string[] = meta.map((f: any) => f.name);
+    const e = Array.isArray(ents.entity) ? ents.entity[0] : ents.entity;
+    const campos: Record<string, string | null> = {};
+    nomes.forEach((n, i) => {
+      const v = e["f" + i];
+      campos[n] = v && v.$ !== undefined ? String(v.$) : null;
+    });
+    return json({
+      placa: chave,
+      codveiculo,
+      registros_com_essa_placa: achados.length,
+      total_de_campos: nomes.length,
+      campos,
+    });
+  } finally {
+    await logout(sessao);
+  }
+}
+
 // ---------- Execução ----------
 async function executar(modo: "simular" | "aplicar", origem: string) {
   const emCurso = await sql`select id from public.sankhya_vehicle_sync_runs
@@ -208,6 +266,7 @@ async function tratar(req: Request): Promise<Response> {
       return json({ sankhya_acessivel: false, erro: String(e), ms: Date.now() - t0 }, 502);
     }
   }
+  if (corpo.modo === "inspecionar") return inspecionar(corpo.placa);
   return executar(corpo.modo === "aplicar" ? "aplicar" : "simular", origem);
 }
 

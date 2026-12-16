@@ -23,6 +23,9 @@ export interface SankhyaCandidateFields {
   model_year: number | null;
   tare_kg: number | null;
   lotacao_kg: number | null;
+  /** Só do complemento (migração 30): o portal não tem os códigos do Sankhya. */
+  sankhya_codcid: number | null;
+  sankhya_combustivel: string | null;
 }
 
 const REQUIRED: { key: keyof SankhyaCandidateFields; label: string }[] = [
@@ -37,6 +40,8 @@ const REQUIRED: { key: keyof SankhyaCandidateFields; label: string }[] = [
   { key: "model_year", label: "Ano do modelo" },
   { key: "tare_kg", label: "Tara" },
   { key: "lotacao_kg", label: "Lotação" },
+  { key: "sankhya_codcid", label: "Cidade do veículo" },
+  { key: "sankhya_combustivel", label: "Combustível" },
 ];
 
 function filled(value: unknown): boolean {
@@ -99,6 +104,8 @@ export interface SankhyaComplement {
   tipo_carroceria: string | null;
   ano_fabricacao: number | null;
   ano_modelo: number | null;
+  codcid: number | null;
+  combustivel: string | null;
 }
 
 const COMPLEMENT_MAP: [keyof SankhyaCandidateFields, keyof SankhyaComplement][] = [
@@ -106,6 +113,8 @@ const COMPLEMENT_MAP: [keyof SankhyaCandidateFields, keyof SankhyaComplement][] 
   ["sankhya_tipo_carroceria", "tipo_carroceria"],
   ["manufacture_year", "ano_fabricacao"],
   ["model_year", "ano_modelo"],
+  ["sankhya_codcid", "codcid"],
+  ["sankhya_combustivel", "combustivel"],
 ];
 
 /** Campos do portal completados pela tabela do Sankhya, sem sobrescrever nenhum. */

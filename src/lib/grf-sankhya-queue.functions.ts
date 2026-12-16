@@ -24,6 +24,12 @@ export interface SankhyaCandidate {
   tipoCarroceria: string | null;
   anoFabricacao: number | null;
   anoModelo: number | null;
+  /** Cidade do veículo no Sankhya (código e "NOME - UF"), do complemento. */
+  codcid: number | null;
+  cidade: string | null;
+  combustivel: string | null;
+  /** Cidade da placa no portal, só para facilitar a busca (não é enviada). */
+  plateCity: string | null;
   /** Campos que vieram da tabela do Sankhya (completados pela GRF), não do portal. */
   fromComplement: string[];
   /** Campos que a GRF pode completar aqui (rodado, carroceria, anos). */
@@ -38,7 +44,7 @@ export interface SankhyaCandidate {
 }
 
 const VEHICLE_FIELDS =
-  "id, plate, brand_model, renavam, chassis, manufacture_year, model_year, tare_kg, lotacao_kg, completion_status, sankhya_registered";
+  "id, plate, brand_model, renavam, chassis, manufacture_year, model_year, tare_kg, lotacao_kg, plate_city, plate_uf, completion_status, sankhya_registered";
 
 /**
  * Monta os candidatos SÓ LENDO: veículo, visão de integração, vínculo, último
@@ -64,7 +70,9 @@ async function buildCandidates(db: any, vehicles: any[], queueByVehicle: Map<str
       .order("submitted_at", { ascending: false, nullsFirst: false }),
     db
       .from("sankhya_vehicle_complement")
-      .select("vehicle_id, tipo_rodado, tipo_carroceria, ano_fabricacao, ano_modelo")
+      .select(
+        "vehicle_id, tipo_rodado, tipo_carroceria, ano_fabricacao, ano_modelo, codcid, combustivel",
+      )
       .in("vehicle_id", ids),
   ]);
   if (viewResult.error) throw viewResult.error;
@@ -90,6 +98,20 @@ async function buildCandidates(db: any, vehicles: any[], queueByVehicle: Map<str
       c,
     ]),
   );
+  // Nome das cidades escolhidas (migração 30).
+  const codcids = [...complementById.values()]
+    .map((c: any) => Number(c.codcid))
+    .filter((n) => Number.isSafeInteger(n) && n > 0);
+  const cityById = new Map<number, string>();
+  if (codcids.length) {
+    const { data: cities } = await db
+      .from("sankhya_cidade")
+      .select("codcid, nome, uf")
+      .in("codcid", codcids);
+    for (const c of (cities ?? []) as any[]) {
+      cityById.set(Number(c.codcid), c.uf ? `${c.nome} - ${c.uf}` : String(c.nome));
+    }
+  }
 
   return vehicles
     .map((v) => {
@@ -110,6 +132,9 @@ async function buildCandidates(db: any, vehicles: any[], queueByVehicle: Map<str
           model_year: v.model_year ?? null,
           tare_kg: v.tare_kg == null ? null : Number(v.tare_kg),
           lotacao_kg: v.lotacao_kg == null ? null : Number(v.lotacao_kg),
+          // O portal não tem os códigos do Sankhya: vêm só do complemento.
+          sankhya_codcid: null,
+          sankhya_combustivel: null,
         },
         complement
           ? {
@@ -117,6 +142,8 @@ async function buildCandidates(db: any, vehicles: any[], queueByVehicle: Map<str
               tipo_carroceria: complement.tipo_carroceria ?? null,
               ano_fabricacao: complement.ano_fabricacao ?? null,
               ano_modelo: complement.ano_modelo ?? null,
+              codcid: complement.codcid ?? null,
+              combustivel: complement.combustivel ?? null,
             }
           : null,
       );
@@ -132,6 +159,10 @@ async function buildCandidates(db: any, vehicles: any[], queueByVehicle: Map<str
         tipoCarroceria: fields.sankhya_tipo_carroceria,
         anoFabricacao: fields.manufacture_year,
         anoModelo: fields.model_year,
+        codcid: fields.sankhya_codcid,
+        cidade: fields.sankhya_codcid ? (cityById.get(fields.sankhya_codcid) ?? null) : null,
+        combustivel: fields.sankhya_combustivel,
+        plateCity: [v.plate_city, v.plate_uf].filter(Boolean).join(" - ") || null,
         fromComplement,
         completable: completableMissing({
           ...fields,
@@ -146,6 +177,8 @@ async function buildCandidates(db: any, vehicles: any[], queueByVehicle: Map<str
             ? null
             : fields.manufacture_year,
           model_year: fromComplement.includes("model_year") ? null : fields.model_year,
+          sankhya_codcid: null,
+          sankhya_combustivel: null,
         }),
         registrationId: regById.get(id) ?? null,
         missing,
@@ -200,7 +233,16 @@ export const listSankhyaCandidates = createServerFn({ method: "POST" })
     }
 
     const list = await buildCandidates(db, vehicles, queueByVehicle);
-    return { list, queueReady: !queueResult.error };
+    // Opções de combustível (migração 30): só as que a GRF confirmou.
+    const { data: fuels, error: fuelsError } = await db
+      .from("sankhya_combustivel")
+      .select("codigo, descricao")
+      .order("ordem");
+    return {
+      list,
+      queueReady: !queueResult.error,
+      fuelOptions: (fuelsError ? [] : (fuels ?? [])) as { codigo: string; descricao: string }[],
+    };
   });
 
 const vehicleSchema = z.object({ vehicleId: z.string().uuid() });
@@ -272,6 +314,12 @@ const complementSchema = z.object({
   tipoCarroceria: z.enum(SANKHYA_CARROCERIA_OPTIONS).nullable().optional(),
   anoFabricacao: year,
   anoModelo: year,
+  codcid: z.number().int().positive().nullable().optional(),
+  combustivel: z
+    .string()
+    .regex(/^[A-Z0-9]{1,3}$/)
+    .nullable()
+    .optional(),
 });
 
 /**
@@ -309,6 +357,24 @@ export const saveSankhyaComplement = createServerFn({ method: "POST" })
       };
     }
 
+    // Cidade e combustível só valem se existirem nas listas do Sankhya (migração 30).
+    if (data.codcid) {
+      const { data: city } = await db
+        .from("sankhya_cidade")
+        .select("codcid")
+        .eq("codcid", data.codcid)
+        .maybeSingle();
+      if (!city) return { ok: false as const, error: "Cidade não encontrada na lista do Sankhya." };
+    }
+    if (data.combustivel) {
+      const { data: fuel } = await db
+        .from("sankhya_combustivel")
+        .select("codigo")
+        .eq("codigo", data.combustivel)
+        .maybeSingle();
+      if (!fuel) return { ok: false as const, error: "Combustível fora da lista do Sankhya." };
+    }
+
     const { data: authUser } = await supabaseAdmin.auth.admin.getUserById(context.userId!);
     const { error } = await db.from("sankhya_vehicle_complement").upsert(
       {
@@ -317,6 +383,8 @@ export const saveSankhyaComplement = createServerFn({ method: "POST" })
         tipo_carroceria: data.tipoCarroceria ?? null,
         ano_fabricacao: data.anoFabricacao ?? null,
         ano_modelo: data.anoModelo ?? null,
+        codcid: data.codcid ?? null,
+        combustivel: data.combustivel ?? null,
         filled_by: context.userId,
         filled_by_email: authUser?.user?.email ?? null,
         updated_at: new Date().toISOString(),
@@ -325,6 +393,40 @@ export const saveSankhyaComplement = createServerFn({ method: "POST" })
     );
     if (error) return { ok: false as const, error: "Não foi possível salvar. Tente novamente." };
     return { ok: true as const };
+  });
+
+const citySearchSchema = z.object({ q: z.string().max(60) });
+
+/** Busca cidades na cópia da lista do Sankhya (migração 30), pelo nome. Só leitura. */
+export const searchSankhyaCidades = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => citySearchSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { assertGrfUser } = await import("@/lib/grf-auth.server");
+    await assertGrfUser(context.userId);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const db = supabaseAdmin as any;
+    // O Sankhya guarda os nomes em maiúsculas e sem acento.
+    const term = data.q
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toUpperCase()
+      .replace(/[^A-Z0-9 '-]/g, "")
+      .trim();
+    if (term.length < 2) return { cities: [] as { codcid: number; label: string }[] };
+    const { data: rows, error } = await db
+      .from("sankhya_cidade")
+      .select("codcid, nome, uf")
+      .ilike("nome", `%${term}%`)
+      .order("nome")
+      .limit(30);
+    if (error) return { cities: [] as { codcid: number; label: string }[] };
+    return {
+      cities: ((rows ?? []) as any[]).map((r) => ({
+        codcid: Number(r.codcid),
+        label: r.uf ? `${r.nome} - ${r.uf}` : String(r.nome),
+      })),
+    };
   });
 
 /** Retira o OK enquanto o veículo ainda não foi enviado. */

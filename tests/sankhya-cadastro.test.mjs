@@ -24,6 +24,8 @@ const portal = () => ({
   rntrc: '060.000.001',
   color: 'branca',
   engine_number: null,
+  sankhya_codcid: null,
+  sankhya_combustivel: null,
 });
 
 test('código da lista do Sankhya', () => {
@@ -41,6 +43,8 @@ test('complemento só preenche o que o portal tem vazio e não muda o portal', (
     tipo_carroceria: '01-Aberta', // portal já tem 02: vale o portal
     ano_fabricacao: 2023,
     ano_modelo: 2024,
+    codcid: null,
+    combustivel: null,
   });
   assert.equal(JSON.stringify(p), antes);
   assert.equal(dados.sankhya_tipo_rodado, '05-Utilitário');
@@ -51,6 +55,7 @@ test('complemento só preenche o que o portal tem vazio e não muda o portal', (
 test('monta o registro com o mapa combinado', () => {
   const { dados } = juntarComplemento(portal(), {
     tipo_rodado: '05-Utilitário', tipo_carroceria: null, ano_fabricacao: 2023, ano_modelo: 2024,
+    codcid: 1645, combustivel: 'd',
   });
   const { campos, faltando, avisos } = montarCadastro(dados);
   assert.deepEqual(faltando, []);
@@ -69,9 +74,11 @@ test('monta o registro com o mapa combinado', () => {
     TARA: '1131',
     ANTT: '060000001',
     COR: 'BRANCA',
+    CODCID: '1645',
+    COMBUSTIVEL: 'D',
     ...CAMPOS_FIXOS,
   });
-  for (const k of ['PROPRIO', 'TIPOPROP', 'CATEGORIA', 'CODCID', 'COMBUSTIVEL', 'CODVEICULO']) {
+  for (const k of ['PROPRIO', 'TIPOPROP', 'CATEGORIA', 'CODVEICULO']) {
     assert.equal(k in campos, false, k);
   }
 });
@@ -79,7 +86,7 @@ test('monta o registro com o mapa combinado', () => {
 test('faltando dados obrigatórios: não envia', () => {
   const p = { ...portal(), renavam: 'abc', lotacao_kg: null, tare_kg: '0', sankhya_codparc: null };
   const { faltando } = montarCadastro(p);
-  for (const f of ['Renavam', 'Lotação', 'Tara', 'Parceiro (código da transportadora)', 'Tipo de rodado', 'Ano de fabricação', 'Ano do modelo']) {
+  for (const f of ['Renavam', 'Lotação', 'Tara', 'Parceiro (código da transportadora)', 'Tipo de rodado', 'Ano de fabricação', 'Ano do modelo', 'Cidade do veículo', 'Combustível']) {
     assert.ok(faltando.includes(f), f);
   }
 });
@@ -90,7 +97,7 @@ test('ano do modelo menor que o de fabricação: não envia', () => {
 });
 
 test('sem RNTRC: envia sem ANTT e avisa', () => {
-  const p = { ...portal(), rntrc: null, manufacture_year: 2020, model_year: 2020, sankhya_tipo_rodado: '05-Utilitário' };
+  const p = { ...portal(), rntrc: null, manufacture_year: 2020, model_year: 2020, sankhya_tipo_rodado: '05-Utilitário', sankhya_codcid: 1645, sankhya_combustivel: 'D' };
   const r = montarCadastro(p);
   assert.deepEqual(r.faltando, []);
   assert.equal('ANTT' in r.campos, false);

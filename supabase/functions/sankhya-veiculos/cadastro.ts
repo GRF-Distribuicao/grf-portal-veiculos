@@ -3,14 +3,17 @@
 //
 // Regras combinadas com a GRF:
 // - O portal prevalece. O complemento da aba Integração (migração 28) só
-//   preenche rodado, carroceria e anos quando o portal está vazio.
+//   preenche rodado, carroceria e anos quando o portal está vazio. Cidade
+//   (CODCID) e combustível (migração 30) vêm só do complemento, porque o
+//   portal não tem os códigos do Sankhya.
 // - Campos vindos do portal: placa, marca/modelo, renavam, chassi, anos,
 //   rodado, carroceria, parceiro, PESOMAX (lotação), TARA, ANTT (RNTRC), cor e
 //   número do motor.
 // - Campos fixos, iguais nos veículos já cadastrados no Sankhya (conferidos
 //   com o modo inspecionar): ATIVO, EMPPARC, TIPOVEICULO, VIATRANSP, AFERICAO,
 //   TIPOAFERICAO, EMITEEXPED.
-// - PROPRIO, TIPOPROP, CATEGORIA, CODCID e COMBUSTIVEL não são enviados.
+// - CODCID e COMBUSTIVEL são obrigatórios (o Sankhya recusou o cadastro sem
+//   CODCID). PROPRIO, TIPOPROP e CATEGORIA não são enviados.
 
 export interface VeiculoPortal {
   plate: string | null;
@@ -27,6 +30,8 @@ export interface VeiculoPortal {
   rntrc: string | null;
   color: string | null;
   engine_number: string | null;
+  sankhya_codcid: number | null;
+  sankhya_combustivel: string | null;
 }
 
 export interface ComplementoSankhya {
@@ -34,6 +39,8 @@ export interface ComplementoSankhya {
   tipo_carroceria: string | null;
   ano_fabricacao: number | null;
   ano_modelo: number | null;
+  codcid: number | null;
+  combustivel: string | null;
 }
 
 export const CAMPOS_FIXOS: Readonly<Record<string, string>> = {
@@ -65,6 +72,8 @@ export function juntarComplemento(
     ["sankhya_tipo_carroceria", "tipo_carroceria"],
     ["manufacture_year", "ano_fabricacao"],
     ["model_year", "ano_modelo"],
+    ["sankhya_codcid", "codcid"],
+    ["sankhya_combustivel", "combustivel"],
   ];
   for (const [p, c] of pares) {
     if (vazio(portal[p]) && !vazio(comp[c])) {
@@ -158,6 +167,14 @@ export function montarCadastro(d: VeiculoPortal): {
 
   const motor = texto(d.engine_number).toUpperCase();
   if (motor) campos.NUMMOTOR = motor;
+
+  const codcid = inteiroPositivo(d.sankhya_codcid);
+  if (codcid) campos.CODCID = String(codcid);
+  else faltando.push("Cidade do veículo");
+
+  const combustivel = texto(d.sankhya_combustivel).toUpperCase();
+  if (/^[A-Z0-9]{1,3}$/.test(combustivel)) campos.COMBUSTIVEL = combustivel;
+  else faltando.push("Combustível");
 
   Object.assign(campos, CAMPOS_FIXOS);
   return { campos, faltando, avisos };

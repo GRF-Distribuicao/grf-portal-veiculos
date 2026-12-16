@@ -66,3 +66,65 @@ export const SANKHYA_QUEUE_LABEL: Record<SankhyaQueueStatus, string> = {
   JA_EXISTIA: "Já existia no Sankhya",
   ERRO: "Erro no envio",
 };
+
+/** Listas do cadastro de veículo do Sankhya (iguais às da migração 24). */
+export const SANKHYA_RODADO_OPTIONS = [
+  "00-Não Aplicável",
+  "01-Truck",
+  "02-Toco",
+  "03-Cavalo Mecânico",
+  "04-Van",
+  "05-Utilitário",
+  "06-Outros",
+] as const;
+
+export const SANKHYA_CARROCERIA_OPTIONS = [
+  "00-Não Aplicável",
+  "01-Aberta",
+  "02-Fechada/Baú",
+  "03-Graneleira",
+  "04-Porta Container",
+  "05-Sider",
+] as const;
+
+/**
+ * Dados que a GRF completou na aba Integração (migração 28), numa tabela só do
+ * Sankhya. O portal prevalece: o complemento só preenche o que no portal está
+ * vazio, e nunca é gravado no portal.
+ */
+export interface SankhyaComplement {
+  tipo_rodado: string | null;
+  tipo_carroceria: string | null;
+  ano_fabricacao: number | null;
+  ano_modelo: number | null;
+}
+
+const COMPLEMENT_MAP: [keyof SankhyaCandidateFields, keyof SankhyaComplement][] = [
+  ["sankhya_tipo_rodado", "tipo_rodado"],
+  ["sankhya_tipo_carroceria", "tipo_carroceria"],
+  ["manufacture_year", "ano_fabricacao"],
+  ["model_year", "ano_modelo"],
+];
+
+/** Campos do portal completados pela tabela do Sankhya, sem sobrescrever nenhum. */
+export function withSankhyaComplement(
+  portal: SankhyaCandidateFields,
+  complement: SankhyaComplement | null,
+): { fields: SankhyaCandidateFields; fromComplement: (keyof SankhyaCandidateFields)[] } {
+  const fields: SankhyaCandidateFields = { ...portal };
+  const fromComplement: (keyof SankhyaCandidateFields)[] = [];
+  if (!complement) return { fields, fromComplement };
+  for (const [portalKey, complementKey] of COMPLEMENT_MAP) {
+    const value = complement[complementKey];
+    if (!filled(portal[portalKey]) && filled(value)) {
+      (fields as unknown as Record<string, unknown>)[portalKey] = value;
+      fromComplement.push(portalKey);
+    }
+  }
+  return { fields, fromComplement };
+}
+
+/** Quais dos campos completáveis na aba Integração estão faltando. */
+export function completableMissing(fields: SankhyaCandidateFields): (keyof SankhyaComplement)[] {
+  return COMPLEMENT_MAP.filter(([portalKey]) => !filled(fields[portalKey])).map(([, key]) => key);
+}

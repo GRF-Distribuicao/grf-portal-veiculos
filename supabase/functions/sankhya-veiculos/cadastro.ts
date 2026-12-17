@@ -14,6 +14,10 @@
 //   TIPOAFERICAO, EMITEEXPED.
 // - CODCID e COMBUSTIVEL são obrigatórios (o Sankhya recusou o cadastro sem
 //   CODCID). PROPRIO, TIPOPROP e CATEGORIA não são enviados.
+// - Complementares (opcionais; se o portal não tiver, não vão e viram aviso):
+//   AD_VALALTURA, AD_VALLARGURA, AD_VALCOMPRIMENTO (medidas da carroceria em
+//   metros, conferidas no GRN4981), AD_PALETE (pallets) e CODPARCPROPANTT
+//   (parceiro ANTT = o mesmo código do transportador, conferido no PUV7F20).
 
 export interface VeiculoPortal {
   plate: string | null;
@@ -32,6 +36,10 @@ export interface VeiculoPortal {
   engine_number: string | null;
   sankhya_codcid: number | null;
   sankhya_combustivel: string | null;
+  body_height_m: number | string | null;
+  body_width_m: number | string | null;
+  body_length_m: number | string | null;
+  pallets: number | string | null;
 }
 
 export interface ComplementoSankhya {
@@ -95,6 +103,14 @@ function inteiroPositivo(v: unknown): number | null {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0) return null;
   return Math.round(n);
+}
+
+/** Número positivo com ponto decimal, sem zeros à direita ("2.60" -> "2.6"). */
+function decimalPositivo(v: unknown): string | null {
+  if (v === null || v === undefined || String(v).trim() === "") return null;
+  const n = Number(String(v).trim().replace(",", "."));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return String(n);
 }
 
 function texto(v: unknown): string {
@@ -176,8 +192,50 @@ export function montarCadastro(d: VeiculoPortal): {
   if (/^[A-Z0-9]{1,3}$/.test(combustivel)) campos.COMBUSTIVEL = combustivel;
   else faltando.push("Combustível");
 
+  // Complementares: opcionais.
+  const medidas: [string, unknown, string][] = [
+    ["AD_VALALTURA", d.body_height_m, "Altura"],
+    ["AD_VALLARGURA", d.body_width_m, "Largura"],
+    ["AD_VALCOMPRIMENTO", d.body_length_m, "Comprimento"],
+  ];
+  for (const [campo, valor, nome] of medidas) {
+    const m = decimalPositivo(valor);
+    if (m) campos[campo] = m;
+    else avisos.push(`${nome} vazia no portal`);
+  }
+  const pallets = inteiroPositivo(d.pallets);
+  if (pallets) campos.AD_PALETE = String(pallets);
+  else avisos.push("Pallets vazio no portal");
+  if (codparc) campos.CODPARCPROPANTT = String(codparc);
+
   Object.assign(campos, CAMPOS_FIXOS);
   return { campos, faltando, avisos };
+}
+
+/** Campos que o modo "completar" pode preencher num veículo já cadastrado. */
+export const CAMPOS_COMPLEMENTARES = [
+  "AD_VALALTURA",
+  "AD_VALLARGURA",
+  "AD_VALCOMPRIMENTO",
+  "AD_PALETE",
+  "CODPARCPROPANTT",
+] as const;
+
+/**
+ * Do que o portal tem, só os complementares que estão VAZIOS no Sankhya.
+ * Nunca sobrescreve um valor que já existe lá.
+ */
+export function complementaresVazios(
+  campos: Record<string, string>,
+  gravados: Record<string, string | null>,
+): Record<string, string> {
+  const saida: Record<string, string> = {};
+  for (const k of CAMPOS_COMPLEMENTARES) {
+    const v = campos[k];
+    const g = gravados[k];
+    if (v && (g === null || g === undefined || String(g).trim() === "")) saida[k] = v;
+  }
+  return saida;
 }
 
 /** Campos enviados que o Sankhya gravou diferente (conferência depois do envio). */
@@ -189,7 +247,8 @@ export function divergencias(
   return Object.entries(enviados)
     .filter(([k, v]) => {
       const g = gravados[k];
-      if (/^\d+$/.test(v) && g != null && /^\d+(\.0+)?$/.test(String(g).trim())) {
+      const num = /^\d+(\.\d+)?$/;
+      if (num.test(v) && g != null && num.test(String(g).trim())) {
         return Number(v) !== Number(g);
       }
       return norm(v) !== norm(g ?? null);

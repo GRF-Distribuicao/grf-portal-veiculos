@@ -21,6 +21,12 @@
 // - valores_combustivel: só leitura. Lista os códigos de combustível já
 //            usados nos veículos do Sankhya, com placas de exemplo e o
 //            combustível que o portal tem para elas. Não grava nada.
+//   { "modo": "completar", "placa": "ABC1D23", "enviar": false | true }
+// - completar: para um veículo que o PORTAL já cadastrou no Sankhya (fila
+//            CADASTRADO), preenche lá só os campos complementares (medidas,
+//            pallets e parceiro ANTT) que estiverem VAZIOS no Sankhya. Nunca
+//            sobrescreve um valor existente e não muda nada no portal.
+//            enviar=false (padrão) só mostra o que seria preenchido.
 //   { "modo": "cadastrar", "placa": "ABC1D23", "enviar": false | true }
 // - cadastrar: UM veículo que recebeu o OK na aba Integração.
 //            enviar=false (padrão): só mostra o que seria enviado e confere a
@@ -34,13 +40,15 @@
 //            muda nenhum veículo do portal (padrão).
 // - aplicar: igual, e marca sankhya_registered = true nos veículos do portal
 //            cuja placa existe ATIVA no Sankhya. Nunca desmarca.
-// Só o modo cadastrar (com enviar=true) grava no Sankhya.
+// Só os modos cadastrar e completar (com enviar=true) gravam no Sankhya.
 //
 // Segredos: SANKHYA_USER, SANKHYA_PASS, SANKHYA_SYNC_TOKEN (e opcional
 // SANKHYA_URL). Separados dos da Central de Devoluções.
 import postgres from "npm:postgres@3.4.5";
 import { matchVehicles, plateKey, type PortalVehicle, type SankhyaVehicle } from "./matching.ts";
-import { divergencias, juntarComplemento, montarCadastro, type VeiculoPortal } from "./cadastro.ts";
+import {
+  complementaresVazios, CAMPOS_COMPLEMENTARES, divergencias, juntarComplemento, montarCadastro, type VeiculoPortal,
+} from "./cadastro.ts";
 
 const BASE_URL = Deno.env.get("SANKHYA_URL") ?? "http://sankhya.grfdistribuicao.com.br:60022";
 const LIMITE_MS = 140_000;
@@ -424,6 +432,7 @@ async function cadastrar(placaInformada: unknown, enviar: boolean) {
   const linhas = await sql`
     select v.id, v.plate, v.brand_model, v.renavam, v.chassis, v.manufacture_year, v.model_year,
            v.tare_kg, v.lotacao_kg, v.rntrc, v.color, v.engine_number,
+           v.body_height_m, v.body_width_m, v.body_length_m, v.pallets,
            v.completion_status, v.sankhya_registered,
            vi.sankhya_tipo_rodado, vi.sankhya_tipo_carroceria, vi.sankhya_codparc,
            c.tipo_rodado, c.tipo_carroceria, c.ano_fabricacao, c.ano_modelo, c.codcid, c.combustivel,
@@ -454,6 +463,8 @@ async function cadastrar(placaInformada: unknown, enviar: boolean) {
     rntrc: r.rntrc, color: r.color, engine_number: r.engine_number,
     // O portal não tem os códigos do Sankhya: cidade e combustível vêm só do complemento.
     sankhya_codcid: null, sankhya_combustivel: null,
+    body_height_m: r.body_height_m, body_width_m: r.body_width_m, body_length_m: r.body_length_m,
+    pallets: r.pallets,
   };
   const complemento = r.tipo_rodado || r.tipo_carroceria || r.ano_fabricacao || r.ano_modelo || r.codcid || r.combustivel
     ? {
@@ -549,6 +560,85 @@ async function cadastrar(placaInformada: unknown, enviar: boolean) {
       await erroNaFila(msg.slice(0, 500));
       return json({ placa: chave, resultado: "ERRO", erro: msg }, 502);
     }
+  } finally {
+    await logout(sessao);
+  }
+}
+
+// ---------- Completar (campos complementares de um veículo já cadastrado) ----------
+async function completar(placaInformada: unknown, enviar: boolean) {
+  const chave = plateKey(String(placaInformada ?? ""));
+  if (!/^[A-Z0-9]{7}$/.test(chave)) return json({ erro: "Informe a placa com 7 letras/números." }, 400);
+
+  // Portal: SÓ LEITURA. Só veículo que o PORTAL cadastrou (fila CADASTRADO).
+  const linhas = await sql`
+    select v.id, v.plate, v.body_height_m, v.body_width_m, v.body_length_m, v.pallets,
+           vi.sankhya_codparc, q.status as fila_status, q.codveiculo_sankhya
+      from public.vehicles v
+      join public.sankhya_integration_queue q on q.vehicle_id = v.id
+      left join public.vw_integracao_veiculos vi on vi.vehicle_id = v.id
+     where upper(regexp_replace(v.plate, '[^A-Za-z0-9]', '', 'g')) = ${chave}`;
+  if (linhas.length !== 1) return json({ erro: `Placa ${chave} não encontrada (uma vez) na fila; nada foi enviado.` }, 404);
+  const r: any = linhas[0];
+  const codveiculo = Number(r.codveiculo_sankhya);
+  if (r.fila_status !== "CADASTRADO" || !Number.isSafeInteger(codveiculo) || codveiculo <= 0) {
+    return json({ erro: "Só completa veículo cadastrado pelo portal (fila CADASTRADO); nada foi enviado." }, 409);
+  }
+
+  // Só os complementares do portal (os demais campos não são usados aqui).
+  const { campos } = montarCadastro({
+    plate: r.plate, brand_model: null, renavam: null, chassis: null, manufacture_year: null, model_year: null,
+    sankhya_tipo_rodado: null, sankhya_tipo_carroceria: null, sankhya_codparc: r.sankhya_codparc,
+    tare_kg: null, lotacao_kg: null, rntrc: null, color: null, engine_number: null,
+    sankhya_codcid: null, sankhya_combustivel: null,
+    body_height_m: r.body_height_m, body_width_m: r.body_width_m, body_length_m: r.body_length_m, pallets: r.pallets,
+  });
+
+  const sessao = await login();
+  try {
+    const lista = ["CODVEICULO", "PLACA", ...CAMPOS_COMPLEMENTARES].join(",");
+    const antes = await lerRegistro(sessao, codveiculo, lista);
+    if (!antes) return json({ erro: `O Sankhya não devolveu o veículo ${codveiculo}; nada foi enviado.` }, 502);
+    if (plateKey(antes.PLACA) !== chave) {
+      return json({ erro: `O código ${codveiculo} no Sankhya não é da placa ${chave}; nada foi enviado.` }, 409);
+    }
+    const aEnviar = complementaresVazios(campos, antes);
+    const noSankhya = Object.fromEntries(CAMPOS_COMPLEMENTARES.map((k) => [k, antes[k] ?? null]));
+    if (!Object.keys(aEnviar).length) {
+      return json({ placa: chave, codveiculo, nada_a_completar: true, no_sankhya: noSankhya });
+    }
+    if (!enviar) {
+      return json({ simulacao: true, placa: chave, codveiculo, nada_foi_gravado: true, no_sankhya: noSankhya, seriam_preenchidos: aEnviar });
+    }
+
+    // Atualiza SÓ os campos vazios, pela chave CODVEICULO.
+    const localFields: Record<string, { $: string }> = {};
+    for (const [k, v] of Object.entries(aEnviar)) localFields[k] = { $: v };
+    const j = await sankhya("CRUDServiceProvider.saveRecord", {
+      serviceName: "CRUDServiceProvider.saveRecord",
+      requestBody: {
+        dataSet: {
+          rootEntity: ENTIDADE,
+          includePresentationFields: "N",
+          dataRow: { localFields, key: { CODVEICULO: { $: String(codveiculo) } } },
+          entity: { fieldset: { list: "CODVEICULO,PLACA" } },
+        },
+      },
+    }, sessao);
+    if (j.status !== "1") {
+      return json({ placa: chave, resultado: "ERRO", erro: "O Sankhya recusou: " + (j.statusMessage ?? JSON.stringify(j).slice(0, 500)) }, 502);
+    }
+    const depois = await lerRegistro(sessao, codveiculo, lista);
+    const diferencas = depois ? divergencias(aEnviar, depois) : null;
+    // Portal: nada muda em vehicles. Fila: só o registro do que foi completado.
+    await sql`update public.sankhya_integration_queue
+      set sent_payload = coalesce(sent_payload, '{}'::jsonb) || ${sql.json(aEnviar)},
+          message = ${`Completado pelo portal: ${Object.keys(aEnviar).join(", ")}.`}, updated_at = now()
+      where vehicle_id = ${r.id} and status = 'CADASTRADO'`;
+    return json({
+      placa: chave, resultado: "COMPLETADO", codveiculo, preenchidos: aEnviar,
+      conferencia: depois ? { divergencias: diferencas } : "não foi possível reler o registro",
+    });
   } finally {
     await logout(sessao);
   }
@@ -653,6 +743,7 @@ async function tratar(req: Request): Promise<Response> {
   if (corpo.modo === "atualizar_cidades") return atualizarCidades();
   if (corpo.modo === "valores_combustivel") return valoresCombustivel();
   if (corpo.modo === "cadastrar") return cadastrar(corpo.placa, corpo.enviar === true);
+  if (corpo.modo === "completar") return completar(corpo.placa, corpo.enviar === true);
   return executar(corpo.modo === "aplicar" ? "aplicar" : "simular", origem);
 }
 

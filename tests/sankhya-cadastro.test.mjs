@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CAMPOS_FIXOS,
+  complementaresVazios,
   codigoDaLista,
   divergencias,
   juntarComplemento,
@@ -26,6 +27,10 @@ const portal = () => ({
   engine_number: null,
   sankhya_codcid: null,
   sankhya_combustivel: null,
+  body_height_m: '1.50',
+  body_width_m: '1,2',
+  body_length_m: 7.05,
+  pallets: 4,
 });
 
 test('código da lista do Sankhya', () => {
@@ -76,6 +81,11 @@ test('monta o registro com o mapa combinado', () => {
     COR: 'BRANCA',
     CODCID: '1645',
     COMBUSTIVEL: 'D',
+    AD_VALALTURA: '1.5',
+    AD_VALLARGURA: '1.2',
+    AD_VALCOMPRIMENTO: '7.05',
+    AD_PALETE: '4',
+    CODPARCPROPANTT: '145984',
     ...CAMPOS_FIXOS,
   });
   for (const k of ['PROPRIO', 'TIPOPROP', 'CATEGORIA', 'CODVEICULO']) {
@@ -108,4 +118,24 @@ test('conferência depois do envio', () => {
   const enviados = { PLACA: 'ABC1D23', PESOMAX: '500', RENAVAM: '00123456789', COR: 'BRANCA', TARA: '1131' };
   const gravados = { PLACA: 'ABC1D23', PESOMAX: '500.0', RENAVAM: '00123456789', COR: 'branca', TARA: null };
   assert.deepEqual(divergencias(enviados, gravados), [{ campo: 'TARA', enviado: '1131', gravado: null }]);
+});
+
+test('medidas e pallets são opcionais: sem eles envia e avisa', () => {
+  const p = { ...portal(), manufacture_year: 2020, model_year: 2020, sankhya_tipo_rodado: '05-Utilitário',
+    sankhya_codcid: 1645, sankhya_combustivel: 'D', body_height_m: null, body_width_m: '0', body_length_m: '', pallets: null };
+  const r = montarCadastro(p);
+  assert.deepEqual(r.faltando, []);
+  for (const k of ['AD_VALALTURA', 'AD_VALLARGURA', 'AD_VALCOMPRIMENTO', 'AD_PALETE']) assert.equal(k in r.campos, false, k);
+  assert.equal(r.campos.CODPARCPROPANTT, '145984');
+  assert.equal(r.avisos.length, 4);
+});
+
+test('completar só preenche o que está vazio no Sankhya', () => {
+  const campos = { AD_VALALTURA: '1.5', AD_VALLARGURA: '1.2', AD_VALCOMPRIMENTO: '7.05', AD_PALETE: '4', CODPARCPROPANTT: '145984', PLACA: 'ABC1D23' };
+  const gravados = { AD_VALALTURA: '2.6', AD_VALLARGURA: null, AD_VALCOMPRIMENTO: ' ', AD_PALETE: null, CODPARCPROPANTT: '126923' };
+  assert.deepEqual(complementaresVazios(campos, gravados), { AD_VALLARGURA: '1.2', AD_VALCOMPRIMENTO: '7.05', AD_PALETE: '4' });
+});
+
+test('conferência compara números com casas decimais', () => {
+  assert.deepEqual(divergencias({ AD_VALALTURA: '1.5', AD_PALETE: '4' }, { AD_VALALTURA: '1.50', AD_PALETE: '4' }), []);
 });

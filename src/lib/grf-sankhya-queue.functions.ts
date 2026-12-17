@@ -429,6 +429,109 @@ export const searchSankhyaCidades = createServerFn({ method: "POST" })
     };
   });
 
+/**
+ * Chama a função sankhya-veiculos (modo "cadastrar") com o mesmo token da
+ * rotina diária. O token fica só no servidor (variável SANKHYA_SYNC_TOKEN).
+ */
+async function callSankhyaCadastro(plate: string, enviar: boolean) {
+  const { requireEnv } = await import("@/integrations/supabase/env");
+  const [url] = requireEnv(["SUPABASE_URL"]) as [string];
+  const token = process.env["SANKHYA_SYNC_TOKEN"]?.trim();
+  if (!token) {
+    return {
+      ok: false as const,
+      error: "Falta configurar a variável SANKHYA_SYNC_TOKEN no servidor (Vercel).",
+    };
+  }
+  try {
+    const resp = await fetch(`${url}/functions/v1/sankhya-veiculos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-sync-token": token },
+      body: JSON.stringify({ modo: "cadastrar", placa: plate, enviar }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const body: any = await resp.json().catch(() => null);
+    if (!body) return { ok: false as const, error: `Resposta inválida (HTTP ${resp.status}).` };
+    return { ok: true as const, status: resp.status, body };
+  } catch {
+    return {
+      ok: false as const,
+      error: "Sem resposta da integração. Confira o status do veículo antes de tentar de novo.",
+    };
+  }
+}
+
+/** Placa de um veículo que está na fila com OK (pode ser enviado). */
+async function plateReadyToSend(vehicleId: string) {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const db = supabaseAdmin as any;
+  const { data: queued } = await db
+    .from("sankhya_integration_queue")
+    .select("status, plate")
+    .eq("vehicle_id", vehicleId)
+    .maybeSingle();
+  if (!queued || !["AGUARDANDO_ENVIO", "ERRO"].includes(queued.status)) return null;
+  return String(queued.plate);
+}
+
+export interface SankhyaSendPreview {
+  campos: Record<string, string>;
+  avisos: string[];
+  jaExiste: boolean;
+}
+
+/** Mostra o que seria enviado ao Sankhya. Não grava nada (enviar=false). */
+export const previewSankhyaSend = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => vehicleSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { assertGrfUser } = await import("@/lib/grf-auth.server");
+    await assertGrfUser(context.userId);
+    const plate = await plateReadyToSend(data.vehicleId);
+    if (!plate)
+      return { ok: false as const, error: "Este veículo não está com OK para cadastrar." };
+    const call = await callSankhyaCadastro(plate, false);
+    if (!call.ok) return call;
+    const b = call.body;
+    if (!b.simulacao) {
+      const faltando = Array.isArray(b.faltando) ? ` (${b.faltando.join(", ")})` : "";
+      return { ok: false as const, error: `${b.erro ?? "Não foi possível simular."}${faltando}` };
+    }
+    const preview: SankhyaSendPreview = {
+      campos: b.campos_que_seriam_enviados ?? {},
+      avisos: Array.isArray(b.avisos) ? b.avisos : [],
+      jaExiste: Array.isArray(b.ja_existe_no_sankhya) && b.ja_existe_no_sankhya.length > 0,
+    };
+    return { ok: true as const, preview };
+  });
+
+/** Envia UM veículo ao Sankhya (enviar=true). As travas ficam na função. */
+export const sendSankhyaVehicle = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d: unknown) => vehicleSchema.parse(d))
+  .handler(async ({ data, context }) => {
+    const { assertGrfUser } = await import("@/lib/grf-auth.server");
+    await assertGrfUser(context.userId);
+    const plate = await plateReadyToSend(data.vehicleId);
+    if (!plate)
+      return { ok: false as const, error: "Este veículo não está com OK para cadastrar." };
+    const call = await callSankhyaCadastro(plate, true);
+    if (!call.ok) return call;
+    const b = call.body;
+    if (b.resultado === "CADASTRADO" || b.resultado === "JA_EXISTIA") {
+      const divergencias = Array.isArray(b.conferencia?.divergencias)
+        ? (b.conferencia.divergencias as { campo: string }[]).map((d) => d.campo)
+        : [];
+      return {
+        ok: true as const,
+        resultado: b.resultado as "CADASTRADO" | "JA_EXISTIA",
+        codveiculo: Number(b.codveiculo) || null,
+        divergencias,
+      };
+    }
+    return { ok: false as const, error: String(b.erro ?? "O Sankhya não confirmou o cadastro.") };
+  });
+
 /** Retira o OK enquanto o veículo ainda não foi enviado. */
 export const cancelSankhyaCadastro = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])

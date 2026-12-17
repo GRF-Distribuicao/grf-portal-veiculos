@@ -13,6 +13,8 @@ import {
   approveSankhyaCadastro,
   saveSankhyaComplement,
   searchSankhyaCidades,
+  previewSankhyaSend,
+  sendSankhyaVehicle,
   cancelSankhyaCadastro,
   getSankhyaSyncStatus,
   listSankhyaCandidates,
@@ -155,6 +157,7 @@ function SankhyaCandidatesSection() {
   const [filter, setFilter] = useState<SankhyaFilter>("PRONTOS");
   const [busy, setBusy] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const [sendingFor, setSendingFor] = useState<string | null>(null);
   const { data, isLoading } = useQuery({
     queryKey: ["sankhya-candidates"],
     queryFn: () => list(),
@@ -192,9 +195,9 @@ function SankhyaCandidatesSection() {
     <section className="mt-8">
       <h2 className="text-lg font-bold">Cadastro no Sankhya</h2>
       <p className="mt-1 text-sm text-muted-foreground">
-        Veículos com cadastro completo que ainda não estão no Sankhya. Confira e dê o OK: só os
-        veículos com OK serão enviados quando a rotina de cadastro for ativada. Dar o OK não altera
-        o cadastro do veículo.
+        Veículos com cadastro completo que ainda não estão no Sankhya. Confira e dê o OK; depois use
+        "Enviar ao Sankhya" para conferir os campos e enviar, um veículo por vez. Nada disso altera
+        o cadastro do veículo no portal.
       </p>
       {data && !data.queueReady && (
         <p className="mt-3 rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">
@@ -289,6 +292,15 @@ function SankhyaCandidatesSection() {
                   {c.queueStatus === "AGUARDANDO_ENVIO" || c.queueStatus === "ERRO" ? (
                     <Button
                       size="sm"
+                      disabled={busy === c.vehicleId}
+                      onClick={() => setSendingFor(sendingFor === c.vehicleId ? null : c.vehicleId)}
+                    >
+                      {sendingFor === c.vehicleId ? "Fechar" : "Enviar ao Sankhya"}
+                    </Button>
+                  ) : null}
+                  {c.queueStatus === "AGUARDANDO_ENVIO" || c.queueStatus === "ERRO" ? (
+                    <Button
+                      size="sm"
                       variant="outline"
                       disabled={busy === c.vehicleId}
                       onClick={() => void act(c, "cancel")}
@@ -297,6 +309,15 @@ function SankhyaCandidatesSection() {
                     </Button>
                   ) : null}
                 </div>
+                {sendingFor === c.vehicleId && (
+                  <SendPanel
+                    candidate={c}
+                    onDone={async () => {
+                      setSendingFor(null);
+                      await queryClient.invalidateQueries({ queryKey: ["sankhya-candidates"] });
+                    }}
+                  />
+                )}
                 {editing === c.vehicleId && (
                   <ComplementForm
                     candidate={c}
@@ -631,5 +652,125 @@ function ComplementForm({
         </Button>
       </div>
     </form>
+  );
+}
+
+const SEND_LABELS: Record<string, string> = {
+  PLACA: "Placa",
+  MARCAMODELO: "Marca/modelo",
+  RENAVAM: "Renavam",
+  CHASSIS: "Chassi",
+  ANOFABRIC: "Ano de fabricação",
+  ANOMOD: "Ano do modelo",
+  TIPOROD: "Tipo de rodado",
+  TIPOCAR: "Tipo de carroceria",
+  CODPARC: "Parceiro",
+  PESOMAX: "Lotação (kg)",
+  TARA: "Tara (kg)",
+  ANTT: "ANTT (RNTRC)",
+  COR: "Cor",
+  NUMMOTOR: "Nº do motor",
+  CODCID: "Cidade (código)",
+  COMBUSTIVEL: "Combustível",
+  AD_VALALTURA: "Altura (m)",
+  AD_VALLARGURA: "Largura (m)",
+  AD_VALCOMPRIMENTO: "Comprimento (m)",
+  AD_PALETE: "Pallets",
+  CODPARCPROPANTT: "Parceiro ANTT",
+};
+
+/**
+ * Envio ao Sankhya, um veículo por vez: primeiro mostra o que seria enviado
+ * (simulação, nada é gravado) e só envia depois da confirmação.
+ */
+function SendPanel({
+  candidate,
+  onDone,
+}: {
+  candidate: SankhyaCandidate;
+  onDone: () => Promise<void>;
+}) {
+  const preview = useServerFn(previewSankhyaSend);
+  const send = useServerFn(sendSankhyaVehicle);
+  const [sending, setSending] = useState(false);
+  const { data, isLoading } = useQuery({
+    queryKey: ["sankhya-send-preview", candidate.vehicleId],
+    queryFn: () => preview({ data: { vehicleId: candidate.vehicleId } }),
+    staleTime: 0,
+    gcTime: 0,
+  });
+
+  async function confirm() {
+    setSending(true);
+    try {
+      const result = await send({ data: { vehicleId: candidate.vehicleId } });
+      if (!result.ok) {
+        toast.error(result.error);
+        await onDone();
+        return;
+      }
+      const plate = prettyPlate(candidate.plate);
+      if (result.resultado === "JA_EXISTIA") {
+        toast.success(
+          `${plate} já existia no Sankhya (código ${result.codveiculo}); nada foi enviado.`,
+        );
+      } else if (result.divergencias.length) {
+        toast.warning(
+          `${plate} cadastrado (código ${result.codveiculo}). Conferir no Sankhya: ${result.divergencias.join(", ")}.`,
+        );
+      } else {
+        toast.success(`${plate} cadastrado no Sankhya (código ${result.codveiculo}).`);
+      }
+      await onDone();
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <div className="w-full rounded-md border border-border bg-surface p-3 text-sm">
+      {isLoading ? (
+        <p className="text-muted-foreground">Conferindo no Sankhya o que seria enviado…</p>
+      ) : !data?.ok ? (
+        <p className="font-semibold text-destructive">
+          {data?.error ?? "Não foi possível simular."}
+        </p>
+      ) : (
+        <>
+          <p className="text-xs text-muted-foreground">
+            Confira antes de enviar. Nada foi gravado ainda. No portal, só a marca de cadastrado no
+            Sankhya muda depois do envio.
+          </p>
+          {data.preview.jaExiste && (
+            <p className="mt-2 font-semibold">
+              A placa já existe no Sankhya: o envio só marca o veículo como cadastrado.
+            </p>
+          )}
+          <dl className="mt-3 grid gap-x-4 gap-y-1 text-xs sm:grid-cols-3">
+            {Object.entries(data.preview.campos)
+              .filter(([k]) => SEND_LABELS[k])
+              .map(([k, v]) => (
+                <div
+                  key={k}
+                  className="flex justify-between gap-2 border-b border-border/50 py-0.5"
+                >
+                  <dt className="text-muted-foreground">{SEND_LABELS[k]}</dt>
+                  <dd className="font-semibold">{v}</dd>
+                </div>
+              ))}
+          </dl>
+          {data.preview.avisos.length > 0 && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Não vão por falta no portal: {data.preview.avisos.join(", ")}.
+            </p>
+          )}
+          <div className="mt-3 flex justify-end">
+            <Button size="sm" disabled={sending} onClick={() => void confirm()}>
+              {sending ? "Enviando…" : "Confirmar envio ao Sankhya"}
+            </Button>
+          </div>
+        </>
+      )}
+    </div>
   );
 }

@@ -132,6 +132,33 @@ export const Route = createFileRoute("/admin/ocupacao_/painel")({
           }
         }
 
+        /*
+         * Aba Agendamentos (só lê o histórico; grava apenas em
+         * grf_occupation_schedules):
+         *   { action: "agendamentos_list" }                → romaneios RKS1000 + marcação
+         *   { action: "agendamentos_save", item: {...} }   → NF / agendar / placa / cancelar / desfazer
+         */
+        if (payload.action === "agendamentos_list" || payload.action === "agendamentos_save") {
+          try {
+            const { listOccupationSchedules, saveOccupationSchedule } =
+              await import("@/lib/grf-occupation-schedules.server");
+            if (payload.action === "agendamentos_list") {
+              return jsonResponse(200, { ok: true, ...(await listOccupationSchedules()) });
+            }
+            const items = await saveOccupationSchedule(auth, (payload as { item?: unknown }).item);
+            return jsonResponse(200, { ok: true, item: items[0] ?? null, items });
+          } catch (err) {
+            const declared =
+              err && typeof err === "object" ? (err as { status?: unknown }).status : null;
+            const status =
+              typeof declared === "number" && declared >= 400 && declared < 600 ? declared : 500;
+            const message =
+              err instanceof Error ? err.message : "Falha ao acessar os agendamentos.";
+            if (status >= 500) console.error("[ocupacao] falha nos agendamentos:", err);
+            return jsonResponse(status, { error: message });
+          }
+        }
+
         if (!Array.isArray(payload.rows)) {
           return jsonResponse(400, { error: "Campo 'rows' ausente ou não é uma lista." });
         }
